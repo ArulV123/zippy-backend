@@ -957,354 +957,13 @@ SOCIAL = {
     "okay":       "Sure! 👍",
 }
 
+
 # ─────────────────────────────────────────────────────────────────────
 #  REQUEST / ROUTES
 # ─────────────────────────────────────────────────────────────────────
 class ChatRequest(BaseModel):
     message: str
     history: list = []
-    mode: str = ""
-    modeLabel: str = ""
-    modeDirective: str = ""
-    clarify: bool = False
-    sourceLinks: list = []
-
-
-MODE_ALIASES = {
-    "normal": "normal",
-    "agent": "agent",
-    "websearch": "websearch",
-    "web search": "websearch",
-    "complex": "complex",
-    "complex thinking": "complex",
-    "research": "research",
-}
-
-_MODE_PREFIX_RE = re.compile(
-    r'^\s*(?:\[(normal|agent|websearch|web search|complex|complex thinking|research)\]'
-    r'|(normal|agent|websearch|web search|complex|complex thinking|research)\s*[:\-])\s*',
-    re.IGNORECASE,
-)
-
-_URL_RE = re.compile(r"https?://[^\s<>\"']+")
-
-
-def _normalize_mode(mode: str | None, message: str) -> tuple[str, str]:
-    raw_mode = (mode or "").strip().lower()
-    if raw_mode:
-        raw_mode = raw_mode.replace("_", " ").replace("-", " ")
-        raw_mode = re.sub(r'\s+', ' ', raw_mode).strip()
-        raw_mode = MODE_ALIASES.get(raw_mode, raw_mode)
-        if raw_mode in {"normal", "agent", "websearch", "complex", "research"}:
-            return raw_mode, message
-
-    m = _MODE_PREFIX_RE.match(message or "")
-    if m:
-        prefix = (m.group(1) or m.group(2) or "").strip().lower()
-        prefix = prefix.replace("_", " ").replace("-", " ")
-        prefix = re.sub(r'\s+', ' ', prefix).strip()
-        prefix = MODE_ALIASES.get(prefix, prefix)
-        if prefix in {"normal", "agent", "websearch", "complex", "research"}:
-            cleaned = _MODE_PREFIX_RE.sub("", message, count=1).strip()
-            return prefix, cleaned
-
-    return "normal", message
-
-
-def _extract_urls(text: str) -> list[str]:
-    urls = []
-    for u in _URL_RE.findall(text or ""):
-        u = u.rstrip(").,;]}>\"'")
-        if u and u not in urls:
-            urls.append(u)
-    return urls
-
-
-def _domain_from_url(url: str) -> str:
-    try:
-        from urllib.parse import urlparse
-        host = urlparse(url).hostname or ""
-        return host.lower().removeprefix("www.")
-    except Exception:
-        return ""
-
-
-def _html_to_text(html: str) -> str:
-    html = re.sub(r'(?is)<(script|style|noscript|svg|canvas).*?>.*?</\1>', ' ', html)
-    html = re.sub(r'(?is)<!--.*?-->', ' ', html)
-    html = re.sub(r'(?is)<head.*?>.*?</head>', ' ', html)
-    html = re.sub(r'(?is)<[^>]+>', ' ', html)
-    html = html.replace("&nbsp;", " ").replace("&amp;", "&")
-    html = re.sub(r'\s+', ' ', html).strip()
-    return html
-
-
-def _fetch_url_preview(url: str, max_chars: int = 6000) -> dict | None:
-    if not url:
-        return None
-    if not url.lower().startswith(("http://", "https://")):
-        url = "https://" + url.lstrip("/")
-
-    try:
-        r = requests.get(
-            url,
-            headers={**BASE_H, "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
-            timeout=10,
-            allow_redirects=True,
-        )
-        r.raise_for_status()
-        final_url = r.url or url
-        ctype = (r.headers.get("content-type") or "").lower()
-        title = ""
-        content = ""
-
-        if "html" in ctype or "<html" in (r.text[:4000].lower() if r.text else ""):
-            html = r.text or ""
-            title_m = re.search(r"<title[^>]*>(.*?)</title>", html, re.IGNORECASE | re.DOTALL)
-            if title_m:
-                title = re.sub(r"\s+", " ", title_m.group(1)).strip()
-            content = _html_to_text(html)
-        else:
-            content = re.sub(r"\s+", " ", (r.text or "")).strip()
-
-        if not title:
-            title = _domain_from_url(final_url) or _domain_from_url(url) or "Web page"
-
-        if not content:
-            content = f"Fetched from {final_url}, but no readable text could be extracted."
-
-        content = content[:max_chars]
-        domain = _domain_from_url(final_url) or _domain_from_url(url) or "web"
-        return {
-            "source": f"URL source — {domain}",
-            "title": title,
-            "url": final_url,
-            "content": content,
-        }
-    except Exception as e:
-        print(f"[url] {url}: {e}")
-        return None
-
-
-def _unique_sources(items: list[dict]) -> list[dict]:
-    seen = set()
-    out = []
-    for item in items:
-        if not item:
-            continue
-        key = (item.get("url") or item.get("title") or "").strip().lower()
-        if not key or key in seen:
-            continue
-        seen.add(key)
-        out.append(item)
-    return out
-
-
-def _format_clarify_reply(plan: dict, mode: str) -> str:
-    label = {
-        "complex": "Complex thinking",
-        "research": "Research",
-        "websearch": "Websearch",
-    }.get(mode, "Clarification")
-
-    summary = (plan.get("goal_summary") or "I need a little more detail before I continue.").strip()
-    questions = plan.get("questions") or []
-    lines = [f"**{label} mode needs a bit more detail.**", "", summary, ""]
-
-    for i, q in enumerate(questions[:4], 1):
-        question = str(q.get("question", "")).strip()
-        options = q.get("options") or []
-        free_text = str(q.get("free_text", "")).strip()
-
-        if not question:
-            continue
-
-        lines.append(f"{i}) {question}")
-        if len(options) >= 2:
-            lines.append(f"   1. {options[0]}")
-            lines.append(f"   2. {options[1]}")
-        if free_text:
-            lines.append(f"   ✏️ {free_text}")
-        lines.append("")
-
-    lines.append("Reply with the option number or type your own answer.")
-    return "\n".join(lines).strip()
-
-
-def _parse_json_object(raw: str) -> dict | None:
-    if not raw:
-        return None
-    cleaned = re.sub(r"```(?:json)?|```", "", raw).strip()
-    match = re.search(r"\{.*\}", cleaned, re.DOTALL)
-    if not match:
-        return None
-    try:
-        obj = json.loads(match.group(0))
-        return obj if isinstance(obj, dict) else None
-    except Exception:
-        return None
-
-
-def _clarify_prompt(mode: str) -> str:
-    extra = ""
-    if mode == "research":
-        extra = (
-            "Research mode should focus on scope, depth, timeframe, and the kind of sources the user wants.\n"
-            "Ask only what is necessary.\n"
-        )
-    elif mode == "complex":
-        extra = (
-            "Complex thinking mode should break down ambiguous requests and ask only the minimum questions needed.\n"
-            "Ask only what is necessary.\n"
-        )
-    elif mode == "websearch":
-        extra = (
-            "Websearch mode should use pasted URLs and live web context if available.\n"
-            "Ask only what is necessary.\n"
-        )
-
-    return f"""You are a clarification planner for Zippy AI.
-
-Mode: {mode}
-{extra}
-Your job:
-- Decide whether the assistant can answer confidently now.
-- If the request is still ambiguous, ask up to 4 clarifying questions.
-- Each question must have exactly 2 short options.
-- Also include a pencil/write-in hint for a custom answer.
-- If enough detail already exists, set needs_clarification to false.
-
-Return ONLY raw JSON:
-{{
-  "needs_clarification": true or false,
-  "goal_summary": "one short sentence",
-  "reasoning": "one short sentence",
-  "questions": [
-    {{
-      "question": "short question",
-      "options": ["option 1", "option 2"],
-      "free_text": "short write-in hint"
-    }}
-  ]
-}}
-
-Rules:
-- Maximum 4 questions.
-- Keep options concise.
-- Do not answer the user's task yet.
-- JSON only."""
-
-
-def run_clarify(user_input: str, mode: str, history: list, source_context: str = "") -> dict:
-    payload_lines = [
-        f"Mode: {mode}",
-        f"User request: {user_input}",
-    ]
-    if source_context:
-        payload_lines.append("Source context:")
-        payload_lines.append(source_context[:12000])
-
-    if history:
-        payload_lines.append("Recent conversation:")
-        for h in history[-8:]:
-            if isinstance(h, dict) and h.get("role") and h.get("content"):
-                payload_lines.append(f"{h['role']}: {str(h['content'])[:500]}")
-
-    box: list[dict] = []
-
-    def _call():
-        try:
-            raw, _ = call_models(
-                [
-                    {"role": "system", "content": _clarify_prompt(mode)},
-                    {"role": "user", "content": "\n\n".join(payload_lines)},
-                ],
-                THINK_MODELS,
-                max_tokens=420,
-                temperature=0.0,
-                top_p=1.0,
-            )
-            parsed = _parse_json_object(raw)
-            if parsed and isinstance(parsed.get("needs_clarification"), bool):
-                parsed.setdefault("questions", [])
-                parsed.setdefault("goal_summary", "")
-                parsed.setdefault("reasoning", "")
-                box.append(parsed)
-        except Exception as e:
-            print(f"[clarify] err: {e}")
-
-    t = threading.Thread(target=_call, daemon=True)
-    t.start()
-    t.join(timeout=8.0)
-
-    if box:
-        return box[0]
-
-    return {
-        "needs_clarification": False,
-        "goal_summary": "",
-        "reasoning": "Timed out.",
-        "questions": [],
-    }
-
-
-def _run_standard_chat(user_input: str, req: ChatRequest, ctx: str = "", sources: list[dict] | None = None, mode_note: str = "") -> dict:
-    reasoning = ""
-    found = bool(sources)
-    sources = sources or []
-
-    # Decide whether to search
-    think = run_thinking(user_input if not ctx else f"{user_input}\n\n{ctx}")
-    needs_search = think.get("needs_search", False)
-    sq = (think.get("search_query") or "").strip() or user_input
-    reasoning = think.get("reasoning", "")
-
-    if mode_note == "research" and not sources:
-        needs_search = True
-
-    if needs_search and mode_note != "agent":
-        search_results = run_search(sq)
-        if search_results:
-            found = True
-            sources = _unique_sources(sources + search_results)
-            ctx = build_context(sq, sources)
-        elif not ctx:
-            ctx = build_context(sq, [])
-    elif sources and not ctx:
-        ctx = build_context(user_input, sources)
-
-    system = make_system(ctx)
-    if mode_note == "research":
-        system += (
-            "\n\n## RESEARCH MODE\n"
-            "- Use the sources carefully.\n"
-            "- End with a short 'Sources used' section.\n"
-        )
-    elif mode_note == "websearch":
-        system += (
-            "\n\n## WEBSEARCH MODE\n"
-            "- Prefer the pasted URLs and live sources in the system context.\n"
-            "- If sources are provided, ground the answer in them.\n"
-        )
-
-    msgs = [{"role": "system", "content": system}]
-
-    for h in req.history[-20:]:
-        if isinstance(h, dict) and h.get("role") and h.get("content"):
-            msgs.append({"role": h["role"], "content": str(h["content"])[:1500]})
-
-    user_msg = (
-        f"[Today is {today_str()}. Use live data from system context.]\n\n{user_input}"
-        if ctx else
-        f"[Today is {today_str()}]\n\n{user_input}"
-    )
-    msgs.append({"role": "user", "content": user_msg})
-
-    reply, _ = call_patient(
-        msgs, CHAT_MODELS,
-        max_tokens=700, temperature=0.65, top_p=0.9, max_wait=50.0,
-    )
-    return {"reply": reply, "thinking": reasoning, "searched": found, "sources": sources}
 
 
 @app.get("/")
@@ -1329,146 +988,66 @@ def root():
 def chat(req: ChatRequest):
     user_input = re.sub(
         r'^(mm+|um+|uh+|hmm+|hm+|err+|ah+|oh+)\s+',
-        '',
-        req.message,
-        flags=re.IGNORECASE
+        '', req.message, flags=re.IGNORECASE
     ).strip()
 
     if not user_input:
-        return {
-            "reply": "Didn't catch that — say again? 😊",
-            "thinking": "",
-            "searched": False,
-            "sources": [],
-        }
-
-    mode, user_input = _normalize_mode(req.mode, user_input)
-    mode = (mode or "normal").strip().lower()
-    if mode not in {"normal", "agent", "websearch", "complex", "research"}:
-        mode = "normal"
+        return {"reply": "Didn't catch that — say again? 😊",
+                "thinking": "", "searched": False, "sources": []}
 
     tl = user_input.lower().strip()
-    source_urls = [s.strip() for s in (req.sourceLinks or []) if isinstance(s, str) and s.strip()]
-    source_urls += [u for u in _extract_urls(user_input) if u not in source_urls]
-    source_urls = list(dict.fromkeys(source_urls))
 
-    pasted_sources: list[dict] = []
-    pasted_source_context = ""
-    if mode in {"websearch", "complex", "research"} and source_urls:
-        for url in source_urls:
-            preview = _fetch_url_preview(url)
-            if preview:
-                pasted_sources.append(preview)
-        pasted_sources = _unique_sources(pasted_sources)
-        if pasted_sources:
-            pasted_source_context = build_context(user_input, pasted_sources)
-
-    # Keep the existing normal chat behavior unchanged.
-    if mode in {"normal", "agent"}:
-        if IMG_RE.search(user_input):
-            return {
-                "reply": IMG_DECLINE,
-                "thinking": "",
-                "searched": False,
-                "sources": [],
-            }
-
-        if tl in IDENTITY:
-            return {
-                "reply": IDENTITY[tl],
-                "thinking": "",
-                "searched": False,
-                "sources": [],
-            }
-        if tl in SOCIAL:
-            return {
-                "reply": SOCIAL[tl],
-                "thinking": "",
-                "searched": False,
-                "sources": [],
-            }
-
-        try:
-            return _run_standard_chat(user_input, req, ctx="", sources=[], mode_note=mode)
-        except RuntimeError as exc:
-            parts    = str(exc).split("|", 1)
-            wait_str = parts[1].strip() if len(parts) == 2 else "a few minutes"
-            return {
-                "reply": (
-                    f"Zippy is taking a short break due to high demand. 🔄\n\n"
-                    f"Please wait **{wait_str}** and try again — "
-                    f"Zippy will be back shortly!"
-                ),
-                "thinking": "",
-                "searched": False,
-                "sources": [],
-            }
-
-    # Mode-aware handling for websearch / complex / research.
     if IMG_RE.search(user_input):
-        return {
-            "reply": IMG_DECLINE,
-            "thinking": "",
-            "searched": False,
-            "sources": [],
-        }
+        return {"reply": IMG_DECLINE, "thinking": "",
+                "searched": False, "sources": []}
 
     if tl in IDENTITY:
-        return {
-            "reply": IDENTITY[tl],
-            "thinking": "",
-            "searched": False,
-            "sources": [],
-        }
+        return {"reply": IDENTITY[tl], "thinking": "",
+                "searched": False, "sources": []}
     if tl in SOCIAL:
-        return {
-            "reply": SOCIAL[tl],
-            "thinking": "",
-            "searched": False,
-            "sources": [],
-        }
+        return {"reply": SOCIAL[tl], "thinking": "",
+                "searched": False, "sources": []}
 
-    # Complex / research: ask clarifying questions first when needed.
-    clarify_plan = None
-    if mode in {"complex", "research"} or req.clarify:
-        clarify_plan = run_clarify(
-            user_input=user_input,
-            mode=mode,
-            history=req.history,
-            source_context=pasted_source_context,
-        )
-        if clarify_plan.get("needs_clarification"):
-            reply_text = _format_clarify_reply(clarify_plan, mode)
-            return {
-                "reply": reply_text,
-                "thinking": clarify_plan.get("reasoning", ""),
-                "searched": bool(pasted_sources),
-                "sources": [
-                    {"title": s["title"], "url": s["url"], "source": s["source"]}
-                    for s in pasted_sources
-                ],
-                "clarify": True,
-                "clarifying_questions": clarify_plan.get("questions", [])[:4],
-                "mode": mode,
-            }
+    # Decide whether to search
+    think        = run_thinking(user_input)
+    needs_search = think.get("needs_search", False)
+    sq           = (think.get("search_query") or "").strip() or user_input
+    reasoning    = think.get("reasoning", "")
 
-    # Websearch / research can use pasted URLs plus live search.
-    sources_for_answer = pasted_sources[:]
-    ctx = pasted_source_context
+    ctx = ""; sources = []; found = False
+    if needs_search:
+        results = run_search(sq)
+        ctx     = build_context(sq, results)
+        if results:
+            found   = True
+            sources = [{"title": r["title"], "url": r["url"], "source": r["source"]}
+                       for r in results]
+
+    # Build messages
+    system = make_system(ctx)
+    msgs   = [{"role": "system", "content": system}]
+
+    for h in req.history[-20:]:
+        if isinstance(h, dict) and h.get("role") and h.get("content"):
+            msgs.append({"role": h["role"], "content": str(h["content"])[:1500]})
+
+    user_msg = (
+        f"[Today is {today_str()}. Use live data from system context.]\n\n{user_input}"
+        if ctx else
+        f"[Today is {today_str()}]\n\n{user_input}"
+    )
+    msgs.append({"role": "user", "content": user_msg})
 
     try:
-        result = _run_standard_chat(
-            user_input,
-            req,
-            ctx=ctx,
-            sources=sources_for_answer,
-            mode_note=mode,
+        reply, _ = call_patient(
+            msgs, CHAT_MODELS,
+            max_tokens=700, temperature=0.65, top_p=0.9, max_wait=50.0,
         )
-        result["mode"] = mode
-        if mode == "research":
-            result["research_sources"] = result.get("sources", [])
-        return result
+        return {"reply": reply, "thinking": reasoning,
+                "searched": found, "sources": sources}
+
     except RuntimeError as exc:
+        # Extract wait time from error — never expose internal names
         parts    = str(exc).split("|", 1)
         wait_str = parts[1].strip() if len(parts) == 2 else "a few minutes"
         return {
@@ -1479,6 +1058,5 @@ def chat(req: ChatRequest):
             ),
             "thinking": "",
             "searched": False,
-            "sources": [],
-            "mode": mode,
+            "sources":  [],
         }
