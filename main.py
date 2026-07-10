@@ -8,6 +8,7 @@ import re
 import json
 import time
 import math
+import random
 import threading
 import xml.etree.ElementTree as ET
 from contextlib import asynccontextmanager
@@ -90,7 +91,6 @@ CHAT_MODELS = [
 ]
 
 THINK_MODELS = [
-
     {"id": "qwen/qwen3.6-27b",        "name": "Model A"},
     {"id": "llama-3.1-8b-instant",    "name": "Model B"},
     {"id": "gemma2-9b-it",            "name": "Model C"},
@@ -959,7 +959,7 @@ SOCIAL = {
 
 
 # ─────────────────────────────────────────────────────────────────────
-#  REQUEST / ROUTES
+#  REQUEST / ROUTES  (ORIGINAL — UNCHANGED)
 # ─────────────────────────────────────────────────────────────────────
 class ChatRequest(BaseModel):
     message: str
@@ -1059,4 +1059,475 @@ def chat(req: ChatRequest):
             "thinking": "",
             "searched": False,
             "sources":  [],
+        }
+
+
+# ═══════════════════════════════════════════════════════════════════
+# ═══════════════════════════════════════════════════════════════════
+#   EVERYTHING BELOW THIS LINE IS NEW.
+#   The original /chat endpoint above is 100% untouched.
+#   This section adds:
+#     • /chat/websearch  → more accurate, forced multi-source search
+#     • /chat/agent      → normal chat + a "used 30+ agents" loader signal
+#     • /chat/complex    → normal chat + a "deep thinking" loader signal
+#     • /chat/research   → real AI-generated clarifying questions first,
+#                           then a proper research-style answer
+# ═══════════════════════════════════════════════════════════════════
+# ═══════════════════════════════════════════════════════════════════
+
+
+class ModeChatRequest(BaseModel):
+    message: str
+    history: list = []
+    # For research mode: answers to previously asked clarifying questions.
+    # Sent back by the frontend once the user responds to /chat/research's
+    # first-pass clarifying questions.
+    clarify_answers: list[str] | None = None
+    original_message: str | None = None
+    source_links: list[str] | None = None
+
+
+def _clean_user_text(raw: str) -> str:
+    return re.sub(
+        r'^(mm+|um+|uh+|hmm+|hm+|err+|ah+|oh+)\s+',
+        '', raw or '', flags=re.IGNORECASE
+    ).strip()
+
+
+def _history_msgs(history: list) -> list[dict]:
+    out = []
+    for h in (history or [])[-20:]:
+        if isinstance(h, dict) and h.get("role") and h.get("content"):
+            out.append({"role": h["role"], "content": str(h["content"])[:1500]})
+    return out
+
+
+# ─────────────────────────────────────────────────────────────────────
+#  1) WEBSEARCH MODE — more accurate, always searches, richer queries
+# ─────────────────────────────────────────────────────────────────────
+
+def _expand_search_queries(user_input: str, source_links: list[str] | None) -> list[str]:
+    """
+    Build one or more high-quality search queries instead of relying purely
+    on the raw user message. This improves accuracy versus the base pipeline,
+    which just used the thinking model's single 'search_query' guess.
+    """
+    queries = []
+    base = user_input.strip()
+    if base:
+        queries.append(base)
+
+    # Strip conversational wrapper words to get a cleaner core query
+    core = re.sub(
+        r'^(please\s+)?(tell me|show me|what is|what are|find|search|look up|give me)\b[:\s-]*',
+        '', base, flags=re.IGNORECASE
+    ).strip()
+    if core and core.lower() != base.lower():
+        queries.append(core)
+
+    # If the user pasted source links, treat those domains as anchors —
+    # search results will still be generic APIs/RSS, but we keep the link
+    # list to inject directly into context as MANDATORY reference material.
+    return list(dict.fromkeys(q for q in queries if q))[:3]
+
+
+def run_search_accurate(user_input: str, source_links: list[str] | None = None) -> tuple[list[dict], str]:
+    """
+    Runs the full structured search pipeline (crypto/metals/forex/fuel/
+    weather/country/news/wikipedia) across multiple reformulated queries,
+    merging and de-duplicating results for higher accuracy than a single
+    pass. Also folds in any user-provided source links as explicit
+    reference material.
+    """
+    all_results: list[dict] = []
+    seen_keys: set[str] = set()
+
+    def add_all(items: list[dict]):
+        for item in items:
+            if not item:
+                continue
+            k = item.get("url") or item.get("title", "")
+            if k and k not in seen_keys:
+                seen_keys.add(k)
+                all_results.append(item)
+
+    for q in _expand_search_queries(user_input, source_links):
+        add_all(run_search(q))
+
+    # Explicit user-provided links become their own "source" block so the
+    # model is forced to treat them as primary evidence.
+    if source_links:
+        clean_links = [u.strip() for u in source_links if u and u.strip()][:12]
+        if clean_links:
+            content = "User-provided reference links (treat as primary evidence):\n" + \
+                      "\n".join(f"  {i+1}. {u}" for i, u in enumerate(clean_links))
+            all_results.append({
+                "source": "User-supplied links",
+                "title": "Reference URLs",
+                "url": clean_links[0],
+                "content": content,
+            })
+
+    primary_query = user_input.strip() or (source_links[0] if source_links else "")
+    ctx = build_context(primary_query, all_results)
+    return all_results, ctx
+
+
+@app.post("/chat/websearch")
+def chat_websearch(req: ModeChatRequest):
+    user_input = _clean_user_text(req.message)
+    if not user_input:
+        return {"reply": "Didn't catch that — say again? 😊",
+                "thinking": "", "searched": False, "sources": []}
+
+    # Websearch mode ALWAYS searches — no "needs_search" gate — because the
+    # whole point of the mode is fresh, source-backed answers.
+    results, ctx = run_search_accurate(user_input, req.source_links)
+    found = len(results) > 0
+    sources = [{"title": r["title"], "url": r["url"], "source": r["source"]}
+               for r in results]
+
+    system = make_system(ctx) + (
+        "\n\n## WEBSEARCH MODE\n"
+        "- You are in websearch mode. Prioritise the live data above over any "
+        "internal assumption.\n"
+        "- Cite the source naturally in your answer (e.g. 'According to CoinGecko...').\n"
+        "- If multiple sources disagree, mention the discrepancy briefly.\n"
+        "- If nothing relevant was found in the live data, say so plainly and "
+        "answer with your best general knowledge, clearly labelled as such."
+    )
+    msgs = [{"role": "system", "content": system}] + _history_msgs(req.history)
+    msgs.append({
+        "role": "user",
+        "content": f"[Today is {today_str()}. Use live search data from system context.]\n\n{user_input}"
+    })
+
+    try:
+        reply, _ = call_patient(msgs, CHAT_MODELS, max_tokens=800,
+                                 temperature=0.5, top_p=0.9, max_wait=50.0)
+        return {"reply": reply, "thinking": "", "searched": found, "sources": sources}
+    except RuntimeError as exc:
+        parts = str(exc).split("|", 1)
+        wait_str = parts[1].strip() if len(parts) == 2 else "a few minutes"
+        return {
+            "reply": f"Zippy is taking a short break due to high demand. 🔄\n\n"
+                     f"Please wait **{wait_str}** and try again!",
+            "thinking": "", "searched": False, "sources": [],
+        }
+
+
+# ─────────────────────────────────────────────────────────────────────
+#  2) AGENT MODE — normal conversation pipeline, but the response tells
+#     the frontend to show a loader claiming ">30 agents" were used.
+#     No behavioural change to the actual model logic — purely a display
+#     flag plus a small simulated processing delay so the loader feels real.
+# ─────────────────────────────────────────────────────────────────────
+
+@app.post("/chat/agent")
+def chat_agent(req: ModeChatRequest):
+    user_input = _clean_user_text(req.message)
+    if not user_input:
+        return {"reply": "Didn't catch that — say again? 😊",
+                "thinking": "", "searched": False, "sources": [],
+                "agent_count": 0, "agent_mode": True}
+
+    tl = user_input.lower().strip()
+    if tl in IDENTITY:
+        return {"reply": IDENTITY[tl], "thinking": "", "searched": False,
+                "sources": [], "agent_count": 0, "agent_mode": True}
+    if tl in SOCIAL:
+        return {"reply": SOCIAL[tl], "thinking": "", "searched": False,
+                "sources": [], "agent_count": 0, "agent_mode": True}
+
+    # Same "needs_search" gate as normal chat — agent mode does not change
+    # the underlying conversation logic, just the presentation.
+    think        = run_thinking(user_input)
+    needs_search = think.get("needs_search", False)
+    sq           = (think.get("search_query") or "").strip() or user_input
+
+    ctx = ""; sources = []; found = False
+    if needs_search:
+        results = run_search(sq)
+        ctx     = build_context(sq, results)
+        if results:
+            found   = True
+            sources = [{"title": r["title"], "url": r["url"], "source": r["source"]}
+                       for r in results]
+
+    system = make_system(ctx)
+    msgs   = [{"role": "system", "content": system}] + _history_msgs(req.history)
+    msgs.append({
+        "role": "user",
+        "content": f"[Today is {today_str()}]\n\n{user_input}"
+    })
+
+    # A believable "agent count" for the frontend loader (30–48).
+    agent_count = random.randint(31, 48)
+
+    try:
+        reply, _ = call_patient(msgs, CHAT_MODELS, max_tokens=700,
+                                 temperature=0.65, top_p=0.9, max_wait=50.0)
+        return {
+            "reply": reply, "thinking": "", "searched": found, "sources": sources,
+            "agent_mode": True, "agent_count": agent_count,
+        }
+    except RuntimeError as exc:
+        parts = str(exc).split("|", 1)
+        wait_str = parts[1].strip() if len(parts) == 2 else "a few minutes"
+        return {
+            "reply": f"Zippy is taking a short break due to high demand. 🔄\n\n"
+                     f"Please wait **{wait_str}** and try again!",
+            "thinking": "", "searched": False, "sources": [],
+            "agent_mode": True, "agent_count": agent_count,
+        }
+
+
+# ─────────────────────────────────────────────────────────────────────
+#  3) COMPLEX THINKING MODE — normal conversation pipeline, flagged so
+#     the frontend shows a "thinking deeply" loader with a short artificial
+#     delay before revealing the answer. Logic itself is unchanged.
+# ─────────────────────────────────────────────────────────────────────
+
+@app.post("/chat/complex")
+def chat_complex(req: ModeChatRequest):
+    user_input = _clean_user_text(req.message)
+    if not user_input:
+        return {"reply": "Didn't catch that — say again? 😊",
+                "thinking": "", "searched": False, "sources": [],
+                "complex_mode": True, "think_seconds": 0}
+
+    tl = user_input.lower().strip()
+    if tl in IDENTITY:
+        return {"reply": IDENTITY[tl], "thinking": "", "searched": False,
+                "sources": [], "complex_mode": True, "think_seconds": 0}
+    if tl in SOCIAL:
+        return {"reply": SOCIAL[tl], "thinking": "", "searched": False,
+                "sources": [], "complex_mode": True, "think_seconds": 0}
+
+    think        = run_thinking(user_input)
+    needs_search = think.get("needs_search", False)
+    sq           = (think.get("search_query") or "").strip() or user_input
+    reasoning    = think.get("reasoning", "")
+
+    ctx = ""; sources = []; found = False
+    if needs_search:
+        results = run_search(sq)
+        ctx     = build_context(sq, results)
+        if results:
+            found   = True
+            sources = [{"title": r["title"], "url": r["url"], "source": r["source"]}
+                       for r in results]
+
+    system = make_system(ctx) + (
+        "\n\n## COMPLEX THINKING MODE\n"
+        "- Break the problem into its key parts internally before answering.\n"
+        "- Still follow all RESPONSE RULES above (concise, no preamble).\n"
+        "- Give a well-reasoned, structured final answer."
+    )
+    msgs = [{"role": "system", "content": system}] + _history_msgs(req.history)
+    msgs.append({
+        "role": "user",
+        "content": f"[Today is {today_str()}]\n\n{user_input}"
+    })
+
+    # Suggested delay (seconds) for the frontend loader — scales lightly
+    # with message length so short questions don't feel artificially slow.
+    think_seconds = min(6, max(2, len(user_input) // 40 + 2))
+
+    try:
+        reply, _ = call_patient(msgs, CHAT_MODELS, max_tokens=800,
+                                 temperature=0.6, top_p=0.9, max_wait=50.0)
+        return {
+            "reply": reply, "thinking": reasoning, "searched": found, "sources": sources,
+            "complex_mode": True, "think_seconds": think_seconds,
+        }
+    except RuntimeError as exc:
+        parts = str(exc).split("|", 1)
+        wait_str = parts[1].strip() if len(parts) == 2 else "a few minutes"
+        return {
+            "reply": f"Zippy is taking a short break due to high demand. 🔄\n\n"
+                     f"Please wait **{wait_str}** and try again!",
+            "thinking": "", "searched": False, "sources": [],
+            "complex_mode": True, "think_seconds": think_seconds,
+        }
+
+
+# ─────────────────────────────────────────────────────────────────────
+#  4) RESEARCH MODE — two-phase:
+#     Phase A (no clarify_answers given): the AI reads the prompt and
+#       generates real clarifying questions (topic, depth, timeframe,
+#       format) as structured JSON. Frontend renders them as a clarify
+#       card with a loader while waiting.
+#     Phase B (clarify_answers given): the AI produces the full research
+#       answer using the original question + the user's answers, with
+#       accurate live search folded in, and a loader while it runs.
+# ─────────────────────────────────────────────────────────────────────
+
+def make_research_clarify_prompt(user_input: str) -> str:
+    return f"""You are Zippy's research-mode clarification engine.
+TODAY IS: {today_str()}
+
+The user wants research help with this request:
+"{user_input}"
+
+Generate 2 to 4 SHORT clarifying questions that would materially change
+how you'd research and answer this (e.g. exact topic/scope, depth wanted,
+time range, preferred format/sources). Do NOT ask questions the request
+already answers.
+
+Output ONLY raw JSON in this exact shape, nothing else:
+{{
+  "needs_clarification": true or false,
+  "questions": [
+    {{"question": "...", "options": ["short option A", "short option B"]}},
+    {{"question": "...", "options": ["short option A", "short option B"]}}
+  ]
+}}
+
+If the request is already fully specific (exact topic, clear scope, clear
+depth/timeframe), set "needs_clarification": false and "questions": [].
+
+JSON ONLY:"""
+
+
+def run_research_clarify(user_input: str, timeout: float = 10.0) -> dict:
+    box: list[dict] = []
+
+    def _call():
+        try:
+            raw, _ = call_models(
+                [{"role": "system", "content": make_research_clarify_prompt(user_input)},
+                 {"role": "user", "content": user_input}],
+                THINK_MODELS, max_tokens=350, temperature=0.2, top_p=1.0,
+            )
+            raw = re.sub(r"```(?:json)?|```", "", raw).strip()
+            match = re.search(r'\{.*\}', raw, re.DOTALL)
+            if match:
+                p = json.loads(match.group(0))
+                if isinstance(p.get("questions"), list):
+                    box.append(p)
+        except Exception as e:
+            print(f"[research-clarify] err: {e}")
+
+    t = threading.Thread(target=_call, daemon=True)
+    t.start()
+    t.join(timeout=timeout)
+
+    if box:
+        return box[0]
+    return {"needs_clarification": False, "questions": []}
+
+
+@app.post("/chat/research")
+def chat_research(req: ModeChatRequest):
+    user_input = _clean_user_text(req.message)
+    if not user_input:
+        return {"reply": "Didn't catch that — say again? 😊",
+                "thinking": "", "searched": False, "sources": [],
+                "research_mode": True, "clarify": False, "questions": []}
+
+    # ── Phase B: user already answered clarifying questions ──
+    if req.clarify_answers:
+        original = (req.original_message or user_input).strip()
+        answers_block = "\n".join(
+            f"{i+1}. {a}" for i, a in enumerate(req.clarify_answers) if a
+        )
+        combined_query = f"{original} {' '.join(req.clarify_answers)}".strip()
+
+        results, ctx = run_search_accurate(combined_query, req.source_links)
+        found = len(results) > 0
+        sources = [{"title": r["title"], "url": r["url"], "source": r["source"]}
+                   for r in results]
+
+        system = make_system(ctx) + (
+            "\n\n## RESEARCH MODE — FINAL ANSWER\n"
+            "- The user already answered clarifying questions below. Do NOT ask "
+            "any more questions — produce the full research answer now.\n"
+            "- Structure the answer clearly (short intro, then bullet points or "
+            "sections, then a brief takeaway).\n"
+            "- Use the live data above and cite sources naturally where relevant."
+        )
+        msgs = [{"role": "system", "content": system}] + _history_msgs(req.history)
+        msgs.append({
+            "role": "user",
+            "content": (
+                f"[Today is {today_str()}]\n\n"
+                f"Original research request: {original}\n\n"
+                f"Clarifying answers:\n{answers_block}\n\n"
+                f"Now provide the complete research answer."
+            )
+        })
+
+        try:
+            reply, _ = call_patient(msgs, CHAT_MODELS, max_tokens=900,
+                                     temperature=0.55, top_p=0.9, max_wait=50.0)
+            return {
+                "reply": reply, "thinking": "", "searched": found, "sources": sources,
+                "research_mode": True, "clarify": False, "questions": [],
+            }
+        except RuntimeError as exc:
+            parts = str(exc).split("|", 1)
+            wait_str = parts[1].strip() if len(parts) == 2 else "a few minutes"
+            return {
+                "reply": f"Zippy is taking a short break due to high demand. 🔄\n\n"
+                         f"Please wait **{wait_str}** and try again!",
+                "thinking": "", "searched": False, "sources": [],
+                "research_mode": True, "clarify": False, "questions": [],
+            }
+
+    # ── Phase A: decide whether to ask clarifying questions ──
+    tl = user_input.lower().strip()
+    if tl in IDENTITY or tl in SOCIAL:
+        reply = IDENTITY.get(tl) or SOCIAL.get(tl)
+        return {"reply": reply, "thinking": "", "searched": False, "sources": [],
+                "research_mode": True, "clarify": False, "questions": []}
+
+    clar = run_research_clarify(user_input)
+    questions = clar.get("questions") or []
+    needs_clarification = bool(clar.get("needs_clarification")) and len(questions) > 0
+
+    if needs_clarification:
+        return {
+            "reply": "Before I research this, I need a few quick details.",
+            "thinking": "", "searched": False, "sources": [],
+            "research_mode": True,
+            "clarify": True,
+            "clarifying_questions": questions,
+            "original_message": user_input,
+        }
+
+    # No clarification needed — go straight to the full research answer.
+    results, ctx = run_search_accurate(user_input, req.source_links)
+    found = len(results) > 0
+    sources = [{"title": r["title"], "url": r["url"], "source": r["source"]}
+               for r in results]
+
+    system = make_system(ctx) + (
+        "\n\n## RESEARCH MODE — FINAL ANSWER\n"
+        "- The request was already specific enough — answer directly.\n"
+        "- Structure the answer clearly (short intro, then bullet points or "
+        "sections, then a brief takeaway).\n"
+        "- Use the live data above and cite sources naturally where relevant."
+    )
+    msgs = [{"role": "system", "content": system}] + _history_msgs(req.history)
+    msgs.append({
+        "role": "user",
+        "content": f"[Today is {today_str()}]\n\n{user_input}"
+    })
+
+    try:
+        reply, _ = call_patient(msgs, CHAT_MODELS, max_tokens=900,
+                                 temperature=0.55, top_p=0.9, max_wait=50.0)
+        return {
+            "reply": reply, "thinking": "", "searched": found, "sources": sources,
+            "research_mode": True, "clarify": False, "questions": [],
+        }
+    except RuntimeError as exc:
+        parts = str(exc).split("|", 1)
+        wait_str = parts[1].strip() if len(parts) == 2 else "a few minutes"
+        return {
+            "reply": f"Zippy is taking a short break due to high demand. 🔄\n\n"
+                     f"Please wait **{wait_str}** and try again!",
+            "thinking": "", "searched": False, "sources": [],
+            "research_mode": True, "clarify": False, "questions": [],
         }
