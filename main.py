@@ -11,6 +11,8 @@ import math
 import random
 import threading
 import xml.etree.ElementTree as ET
+from html import unescape
+from urllib.parse import urlparse
 from contextlib import asynccontextmanager
 from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone, timedelta
@@ -337,7 +339,146 @@ BASE_H = {
     "Accept":     "application/json, text/html, */*",
 }
 
+_URL_RE = re.compile(
+    r'(?i)\b((?:https?://|www\.)[\w\-._~:/?#\[\]@!$&\'()*+,;=%]+)'
+)
+
 _fx: dict = {"rate": None, "ts": 0.0}
+
+def _normalize_url(raw: str) -> str | None:
+    raw = (raw or "").strip().strip('"\'`<>[](){}')
+    if not raw:
+        return None
+    if raw.startswith("www."):
+        raw = "https://" + raw
+    parsed = urlparse(raw)
+    if parsed.scheme in {"http", "https"} and parsed.netloc:
+        return raw
+    if "." in raw and " " not in raw and "/" in raw:
+        return "https://" + raw
+    return None
+
+def _extract_urls_from_text(text: str) -> list[str]:
+    found = []
+    for m in _URL_RE.finditer(text or ""):
+        u = _normalize_url(m.group(1))
+        if u:
+            found.append(u)
+    return list(dict.fromkeys(found))
+
+def _strip_html_for_preview(html_text: str) -> str:
+    html_text = re.sub(r'(?is)<(script|style|noscript).*?>.*?</\1>', ' ', html_text)
+    html_text = re.sub(r'(?is)<!--.*?-->', ' ', html_text)
+    html_text = re.sub(r'(?s)<[^>]+>', ' ', html_text)
+    html_text = unescape(html_text)
+    html_text = re.sub(r'\s+', ' ', html_text).strip()
+    return html_text
+
+def _extract_meta(content: str, name: str) -> str:
+    patterns = [
+        rf'(?is)<meta[^>]+property=["\']{re.escape(name)}["\'][^>]+content=["\'](.*?)["\']',
+        rf'(?is)<meta[^>]+content=["\'](.*?)["\'][^>]+property=["\']{re.escape(name)}["\']',
+        rf'(?is)<meta[^>]+name=["\']{re.escape(name)}["\'][^>]+content=["\'](.*?)["\']',
+        rf'(?is)<meta[^>]+content=["\'](.*?)["\'][^>]+name=["\']{re.escape(name)}["\']',
+    ]
+    for pat in patterns:
+        m = re.search(pat, content)
+        if m:
+            txt = unescape(re.sub(r'\s+', ' ', m.group(1))).strip()
+            if txt:
+                return txt
+    return ""
+
+def _preview_url(url: str, max_chars: int = 560) -> dict | None:
+    url = _normalize_url(url)
+    if not url:
+        return None
+    try:
+        r = requests.get(
+            url,
+            headers={**BASE_H, "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
+            timeout=10,
+            allow_redirects=True,
+        )
+        r.raise_for_status()
+        ctype = (r.headers.get("content-type") or "").lower()
+        final_url = r.url or url
+
+        if "html" in ctype or "<html" in ((r.text or "")[:500].lower()):
+            raw = r.text or ""
+            title = ""
+            m = re.search(r'(?is)<title[^>]*>(.*?)</title>', raw)
+            if m:
+                title = unescape(re.sub(r'\s+', ' ', m.group(1))).strip()
+            og_title = _extract_meta(raw, "og:title")
+            og_desc  = _extract_meta(raw, "og:description")
+            desc     = _extract_meta(raw, "description")
+            h1s = re.findall(r'(?is)<h1[^>]*>(.*?)</h1>', raw)
+            h2s = re.findall(r'(?is)<h2[^>]*>(.*?)</h2>', raw)
+            heading_bits = []
+            for h in h1s[:1] + h2s[:2]:
+                txt = re.sub(r'(?is)<[^>]+>', ' ', h)
+                txt = unescape(re.sub(r'\s+', ' ', txt)).strip()
+                if txt:
+                    heading_bits.append(txt)
+            visible = _strip_html_for_preview(raw)[:max_chars]
+            snippets = []
+            if title:
+                snippets.append(f"Title: {title}")
+            if og_title and og_title != title:
+                snippets.append(f"OG Title: {og_title}")
+            if og_desc:
+                snippets.append(f"Description: {og_desc[:220]}")
+            elif desc:
+                snippets.append(f"Description: {desc[:220]}")
+            if heading_bits:
+                snippets.append("Headings: " + " | ".join(heading_bits[:3]))
+            if visible:
+                snippets.append("Glimpse: " + visible)
+            content = "\n".join(snippets).strip()
+            if not content:
+                content = f"Opened page at {final_url}."
+            return {
+                "source": "URL preview (live)",
+                "title": title or og_title or "Web page preview",
+                "url": final_url,
+                "content": content,
+            }
+
+        text = (r.text or "")[:max_chars] if hasattr(r, "text") else ""
+        text = re.sub(r'\s+', ' ', text).strip()
+        title = final_url.rsplit("/", 1)[-1] or "Web resource"
+        content = f"Content type: {ctype or 'unknown'}\nGlimpse: {text[:max_chars]}" if text else f"Content type: {ctype or 'unknown'}"
+        return {
+            "source": "URL preview (live)",
+            "title": title[:90],
+            "url": final_url,
+            "content": content,
+        }
+    except Exception as e:
+        print(f"[url-preview] {url}: {e}")
+        return {
+            "source": "URL preview (failed)",
+            "title": "Web page preview",
+            "url": url,
+            "content": f"Could not fetch preview for this URL. {type(e).__name__}",
+        }
+
+def _collect_url_previews(user_input: str, source_links: list[str] | None = None) -> list[dict]:
+    urls = []
+    urls.extend(_extract_urls_from_text(user_input or ""))
+    for u in (source_links or []):
+        nu = _normalize_url(u)
+        if nu:
+            urls.append(nu)
+    urls = list(dict.fromkeys(urls))
+    previews = []
+    for u in urls[:5]:
+        p = _preview_url(u)
+        if p:
+            previews.append(p)
+    return previews
+
 
 def get_usd_inr() -> float:
     if time.time() - _fx["ts"] < 300 and _fx["rate"]:
@@ -1151,6 +1292,10 @@ def run_search_accurate(user_input: str, source_links: list[str] | None = None) 
                 seen_keys.add(k)
                 all_results.append(item)
 
+    # URL previews first so pasted links show a quick glimpse instead of
+    # the model trying to infer content from the raw URL text.
+    add_all(_collect_url_previews(user_input, source_links))
+
     for q in _expand_search_queries(user_input, source_links):
         add_all(run_search(q))
 
@@ -1363,6 +1508,58 @@ def chat_complex(req: ModeChatRequest):
 #       accurate live search folded in, and a loader while it runs.
 # ─────────────────────────────────────────────────────────────────────
 
+def _fallback_research_questions(user_input: str) -> dict:
+    """
+    Deterministic fallback so research mode always returns usable questions
+    even when the model times out or returns malformed JSON.
+    """
+    lo = (user_input or "").lower()
+    tokens = re.findall(r"[a-z0-9]+", lo)
+    short = len(tokens) < 6
+
+    questions: list[dict] = []
+
+    if short or any(w in lo for w in {"research", "study", "compare", "best", "analysis", "explain"}):
+        questions.append({
+            "question": "What exact topic or angle should I focus on?",
+            "options": ["Broad overview", "One specific angle", "Comparison"]
+        })
+        questions.append({
+            "question": "Do you want recent live information, background context, or both?",
+            "options": ["Recent live info", "Background context", "Both"]
+        })
+        questions.append({
+            "question": "How detailed should the answer be?",
+            "options": ["Short summary", "Medium detail", "Deep structured answer"]
+        })
+        questions.append({
+            "question": "What format do you want?",
+            "options": ["Bullets", "Paragraphs", "Table", "Step-by-step"]
+        })
+    else:
+        questions.append({
+            "question": "Should I focus on the latest updates or a general explanation?",
+            "options": ["Latest updates", "General explanation", "Both"]
+        })
+        questions.append({
+            "question": "Do you want a quick summary or a detailed breakdown?",
+            "options": ["Quick summary", "Detailed breakdown"]
+        })
+        if any(w in lo for w in {"history", "background", "meaning", "why"}):
+            questions.append({
+                "question": "Should I include background context and examples?",
+                "options": ["Yes", "No"]
+            })
+
+    questions = questions[:4]
+    if len(questions) < 2:
+        questions.append({
+            "question": "How much detail should I include?",
+            "options": ["Short", "Detailed"]
+        })
+
+    return {"needs_clarification": True, "questions": questions[:4]}
+
 def make_research_clarify_prompt(user_input: str) -> str:
     return f"""You are Zippy's research-mode clarification engine.
 TODAY IS: {today_str()}
@@ -1404,8 +1601,11 @@ def run_research_clarify(user_input: str, timeout: float = 10.0) -> dict:
             match = re.search(r'\{.*\}', raw, re.DOTALL)
             if match:
                 p = json.loads(match.group(0))
-                if isinstance(p.get("questions"), list):
-                    box.append(p)
+                if isinstance(p.get("questions"), list) and len(p["questions"]) >= 2:
+                    box.append({
+                        "needs_clarification": True,
+                        "questions": p["questions"][:4],
+                    })
         except Exception as e:
             print(f"[research-clarify] err: {e}")
 
@@ -1415,7 +1615,7 @@ def run_research_clarify(user_input: str, timeout: float = 10.0) -> dict:
 
     if box:
         return box[0]
-    return {"needs_clarification": False, "questions": []}
+    return _fallback_research_questions(user_input)
 
 
 @app.post("/chat/research")
@@ -1475,26 +1675,30 @@ def chat_research(req: ModeChatRequest):
                 "research_mode": True, "clarify": False, "questions": [],
             }
 
-    # ── Phase A: decide whether to ask clarifying questions ──
+    # ── Phase A: always ask clarifying questions first ──
     tl = user_input.lower().strip()
     if tl in IDENTITY or tl in SOCIAL:
         reply = IDENTITY.get(tl) or SOCIAL.get(tl)
         return {"reply": reply, "thinking": "", "searched": False, "sources": [],
-                "research_mode": True, "clarify": False, "questions": []}
+                "research_mode": True, "clarify": False, "questions": [], "clarifying_questions": []}
 
     clar = run_research_clarify(user_input)
     questions = clar.get("questions") or []
-    needs_clarification = bool(clar.get("needs_clarification")) and len(questions) > 0
+    if not questions:
+        clar = _fallback_research_questions(user_input)
+        questions = clar.get("questions") or []
 
-    if needs_clarification:
-        return {
-            "reply": "Before I research this, I need a few quick details.",
-            "thinking": "", "searched": False, "sources": [],
-            "research_mode": True,
-            "clarify": True,
-            "clarifying_questions": questions,
-            "original_message": user_input,
-        }
+    return {
+        "reply": "Before I research this, I need a few quick details.",
+        "thinking": "",
+        "searched": False,
+        "sources": [],
+        "research_mode": True,
+        "clarify": True,
+        "questions": questions,
+        "clarifying_questions": questions,
+        "original_message": user_input,
+    }
 
     # No clarification needed — go straight to the full research answer.
     results, ctx = run_search_accurate(user_input, req.source_links)
@@ -1520,7 +1724,7 @@ def chat_research(req: ModeChatRequest):
                                  temperature=0.55, top_p=0.9, max_wait=50.0)
         return {
             "reply": reply, "thinking": "", "searched": found, "sources": sources,
-            "research_mode": True, "clarify": False, "questions": [],
+            "research_mode": True, "clarify": False, "questions": [], "clarifying_questions": [],
         }
     except RuntimeError as exc:
         parts = str(exc).split("|", 1)
