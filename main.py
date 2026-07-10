@@ -1318,6 +1318,72 @@ def run_search_accurate(user_input: str, source_links: list[str] | None = None) 
     return all_results, ctx
 
 
+
+
+def _shorten_for_reply(text: str, limit: int = 260) -> str:
+    text = re.sub(r'\s+', ' ', (text or '')).strip()
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - 1)].rstrip() + "…"
+
+
+def _extract_websearch_glimpse(content: str) -> str:
+    if not content:
+        return "No preview text returned."
+    lines = []
+    for raw in content.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith(("Title:", "OG Title:", "Description:", "Headings:", "Glimpse:", "Text:", "Snippet:")):
+            lines.append(line)
+    if lines:
+        # Prefer the most useful lines and keep it brief.
+        ordered = []
+        for prefix in ("Title:", "Description:", "Headings:", "Glimpse:", "Text:", "Snippet:"):
+            for line in lines:
+                if line.startswith(prefix) and line not in ordered:
+                    ordered.append(line)
+        return _shorten_for_reply(" · ".join(ordered[:3]), 320)
+    return _shorten_for_reply(content, 320)
+
+
+def _build_websearch_reply(query: str, results: list[dict]) -> str:
+    if not results:
+        return (
+            f"I checked live sources for: {query}\n"
+            "Nothing useful came back from the live lookup."
+        )
+
+    lines = [f"Quick glimpse for: {query}"]
+    shown = 0
+    for item in results:
+        title = item.get("title") or "Source"
+        source = item.get("source") or "Live source"
+        url = item.get("url") or ""
+        content = item.get("content") or ""
+        glimpse = _extract_websearch_glimpse(content)
+
+        # Keep the response compact so it returns fast and does not flood the UI.
+        if url and title != url:
+            lines.append(f"• {title} ({source})")
+        else:
+            lines.append(f"• {source}")
+        lines.append(f"  {glimpse}")
+        shown += 1
+        if shown >= 4:
+            break
+
+    if len(results) > shown:
+        lines.append(f"…and {len(results) - shown} more source(s) found.")
+    lines.append("Kept brief to save tokens.")
+    return "\n".join(lines)
+
+
+def _has_url_text(user_input: str, source_links: list[str] | None = None) -> bool:
+    return bool(_extract_urls_from_text(user_input or "") or (source_links or []))
+
+
 @app.post("/chat/websearch")
 def chat_websearch(req: ModeChatRequest):
     user_input = _clean_user_text(req.message)
@@ -1325,40 +1391,33 @@ def chat_websearch(req: ModeChatRequest):
         return {"reply": "Didn't catch that — say again? 😊",
                 "thinking": "", "searched": False, "sources": []}
 
-    # Websearch mode ALWAYS searches — no "needs_search" gate — because the
-    # whole point of the mode is fresh, source-backed answers.
-    results, ctx = run_search_accurate(user_input, req.source_links)
-    found = len(results) > 0
+    # Fast path: if the prompt contains URLs, inspect those directly and do
+    # not send the page content back through the LLM. That keeps the request
+    # fast and returns only a short glimpse of the page.
+    if _has_url_text(user_input, req.source_links):
+        results = _collect_url_previews(user_input, req.source_links)
+        sources = [{"title": r["title"], "url": r["url"], "source": r["source"]}
+                   for r in results]
+        reply = _build_websearch_reply(user_input, results)
+        return {
+            "reply": reply,
+            "thinking": "",
+            "searched": bool(results),
+            "sources": sources,
+        }
+
+    # Text-only websearch: use the live search pipeline, but return a compact
+    # answer directly instead of routing through the model.
+    results, _ctx = run_search_accurate(user_input, req.source_links)
     sources = [{"title": r["title"], "url": r["url"], "source": r["source"]}
                for r in results]
-
-    system = make_system(ctx) + (
-        "\n\n## WEBSEARCH MODE\n"
-        "- You are in websearch mode. Prioritise the live data above over any "
-        "internal assumption.\n"
-        "- Cite the source naturally in your answer (e.g. 'According to CoinGecko...').\n"
-        "- If multiple sources disagree, mention the discrepancy briefly.\n"
-        "- If nothing relevant was found in the live data, say so plainly and "
-        "answer with your best general knowledge, clearly labelled as such."
-    )
-    msgs = [{"role": "system", "content": system}] + _history_msgs(req.history)
-    msgs.append({
-        "role": "user",
-        "content": f"[Today is {today_str()}. Use live search data from system context.]\n\n{user_input}"
-    })
-
-    try:
-        reply, _ = call_patient(msgs, CHAT_MODELS, max_tokens=800,
-                                 temperature=0.5, top_p=0.9, max_wait=50.0)
-        return {"reply": reply, "thinking": "", "searched": found, "sources": sources}
-    except RuntimeError as exc:
-        parts = str(exc).split("|", 1)
-        wait_str = parts[1].strip() if len(parts) == 2 else "a few minutes"
-        return {
-            "reply": f"Zippy is taking a short break due to high demand. 🔄\n\n"
-                     f"Please wait **{wait_str}** and try again!",
-            "thinking": "", "searched": False, "sources": [],
-        }
+    reply = _build_websearch_reply(user_input, results)
+    return {
+        "reply": reply,
+        "thinking": "",
+        "searched": bool(results),
+        "sources": sources,
+    }
 
 
 # ─────────────────────────────────────────────────────────────────────
