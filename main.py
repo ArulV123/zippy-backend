@@ -1,1062 +1,1579 @@
+"""
+Zippy AI backend (FastAPI) — made by Arul Vethathiri
+
+100% FREE. Works with NO keys at all: it uses public AI services that need no key and
+no account. Your users never sign in anywhere. Keys are optional and only add speed.
+
+PUBLIC (no key, no account) — ON by default
+  Chat:   OVHcloud AI Endpoints (anonymous tier), Kilo Gateway free models, BlockRun free
+          models, Pollinations text, LLM7, AI Horde (always-on last resort)
+  Photos: Kilo free router, BlockRun, Pollinations (+ on-device OCR in the app as backup)
+  Images: Hugging Face Spaces (FLUX / SD 3.5), Pollinations, AI Horde
+  Turn one off with USE_OVH=0, USE_KILO=0, USE_BLOCKRUN=0, USE_POLLINATIONS_TEXT=0,
+  USE_LLM7=0, ALLOW_POLLINATIONS=0 (images).
+  Public services limit each server IP, so Zippy rotates across them automatically.
+
+OPTIONAL free keys (Render → Environment). Each may have extras: NAME_1 … NAME_4.
+    GROQ_API_KEY (your current one, tried first) · GEMINI_API_KEY · OPENROUTER_API_KEY ·
+    CEREBRAS_API_KEY · MISTRAL_API_KEY · GITHUB_MODELS_TOKEN · SAMBANOVA_API_KEY · HF_TOKEN ·
+    CF_ACCOUNT_ID + CF_API_TOKEN (Cloudflare: fastest free images)
+  Images: HF_SPACES (comma list of Spaces), AIHORDE_API_KEY (default 0000000000)
+  Text reading (OCR): OCR_SPACE_API_KEY — free by email at ocr.space/ocrapi (25,000/month).
+    Without it the public demo key is used, which only allows a few requests every 10 minutes.
+
+Render start command:  uvicorn main:app --host 0.0.0.0 --port $PORT
+"""
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from groq import Groq, RateLimitError, APIStatusError
-import requests
-import os
-import re
-import json
-import time
-import math
-import threading
-import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FutTimeout
 from contextlib import asynccontextmanager
 from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone, timedelta
+from urllib.parse import quote, urlparse
+import xml.etree.ElementTree as ET
+import requests
+import os, re, json, time, math, random, base64, uuid, threading
 
 # ─────────────────────────────────────────────────────────────────────
-#  DATE HELPERS
+#  DATE HELPERS  (India time — most users are in IST)
 # ─────────────────────────────────────────────────────────────────────
-_START_TS   = time.time()
-_START_DATE = datetime.fromtimestamp(_START_TS, tz=timezone.utc)
+IST = timezone(timedelta(hours=5, minutes=30))
 
-def _utc_now() -> datetime:
-    return _START_DATE + timedelta(seconds=time.time() - _START_TS)
-
-def today_str() -> str:
-    return _utc_now().strftime("%A, %d %B %Y")
-
-def now_utc_str() -> str:
-    return _utc_now().strftime("%d %b %Y %H:%M UTC")
-
-def current_year() -> int:
-    return _utc_now().year
+def _now() -> datetime:            return datetime.now(IST)
+def today_str() -> str:            return _now().strftime("%A, %d %B %Y")
+def now_str() -> str:              return _now().strftime("%d %b %Y %H:%M IST")
+def current_year() -> int:         return _now().year
 
 
 # ─────────────────────────────────────────────────────────────────────
-#  API KEY POOL
-#  Reads keys from environment variables:
-#    GROQ_API_KEY  → key slot 0  (your original key)
-#    GROQ_KEY_1    → key slot 1
-#    GROQ_KEY_2    → key slot 2
-#
-#  Logic:
-#  • Try every model on key 0 first
-#  • If all models on key 0 are rate-limited → silently move to key 1
-#  • If all models on key 1 are rate-limited → silently move to key 2
-#  • If all keys exhausted → wait for soonest recovery or return friendly error
+#  HTTP — one pooled session, reused everywhere (much faster than new
+#  connections per request)
 # ─────────────────────────────────────────────────────────────────────
+BASE_H = {"User-Agent": "Mozilla/5.0 (compatible; ZippyAI/3.0)",
+          "Accept": "application/json, text/html, */*"}
+HTTP = requests.Session()
+HTTP.headers.update(BASE_H)
+_adapter = requests.adapters.HTTPAdapter(pool_connections=32, pool_maxsize=64, max_retries=0)
+HTTP.mount("https://", _adapter)
+HTTP.mount("http://", _adapter)
 
-def _load_keys() -> list[str]:
-    """Load all API keys from environment, deduplicated, no blanks."""
-    raw = [
-        os.environ.get("GROQ_API_KEY", ""),
-        os.environ.get("GROQ_KEY_1",   ""),
-        os.environ.get("GROQ_KEY_2",   ""),
-    ]
-    seen = set()
-    keys = []
-    for k in raw:
-        k = k.strip()
-        if k and k not in seen:
-            seen.add(k)
-            keys.append(k)
-    return keys
-
-API_KEYS: list[str] = _load_keys()
-
-if not API_KEYS:
-    raise RuntimeError(
-        "No API keys found. Set GROQ_API_KEY, GROQ_KEY_1, GROQ_KEY_2 "
-        "in Render environment variables."
-    )
-
-print(f"[keys] Loaded {len(API_KEYS)} key(s)")
-
-# One Groq client per key
-_clients: list[Groq] = [Groq(api_key=k) for k in API_KEYS]
+EXEC      = ThreadPoolExecutor(max_workers=16)   # search sources
+FEED_EXEC = ThreadPoolExecutor(max_workers=8)    # RSS feeds (separate pool → no deadlock)
 
 
 # ─────────────────────────────────────────────────────────────────────
-#  MODELS
+#  FREE AI PROVIDERS
+#  Every provider below has a permanent free tier. Add any keys you have
+#  in Render → Environment; providers without a key are skipped. Zippy
+#  tries them in order and silently moves on when one is busy. If ALL
+#  are busy it falls back to AI Horde (free, no key at all).
+#  Several keys per provider are allowed: NAME, NAME_1 … NAME_4.
 # ─────────────────────────────────────────────────────────────────────
-CHAT_MODELS = [
-    {"id": "openai/gpt-oss-120b",      "name": "Model A"},
-    {"id": "qwen/qwen3.6-27b",        "name": "Model B"},
-    {"id": "llama-3.1-8b-instant",    "name": "Model C"},
-    {"id": "gemma2-9b-it",            "name": "Model D"},
-    {"id": "llama3-70b-8192",         "name": "Model E"},
-    {"id": "llama3-8b-8192",          "name": "Model F"},
+def _env_list(name: str, default: list[str]) -> list[str]:
+    v = [x.strip() for x in os.environ.get(name, "").split(",") if x.strip()]
+    return v or default
+
+def _keys(*names: str) -> list[str]:
+    out: list[str] = []
+    for n in names:
+        for suf in ("", "_1", "_2", "_3", "_4"):
+            v = os.environ.get(n + suf, "").strip()
+            if v and v not in out: out.append(v)
+    return out
+
+class Provider:
+    def __init__(self, name, base, keys, seeds, discover=None, headers=None, limit=4, chat_path="/chat/completions",
+                 keyless=False):
+        self.name, self.base = name, base.rstrip("/")
+        self.keyless = keyless
+        self.keys = keys if keys else ([""] if keyless else [])   # "" = public, no key at all
+        self.models = {r: list(seeds.get(r, [])) for r in ("chat", "fast", "vision")}
+        self.discover, self.headers, self.limit, self.chat_path = discover, headers or {}, limit, chat_path
+
+def _auth(key: str) -> dict:
+    return {"Authorization": f"Bearer {key}"} if key else {}
+
+def _on(name: str, default: str = "1") -> bool:
+    return os.environ.get(name, default).strip() not in ("0", "false", "no", "off")
+
+CF_ACC = os.environ.get("CF_ACCOUNT_ID", "").strip()
+_ALL_PROVIDERS = [
+    Provider("groq", "https://api.groq.com/openai/v1", _keys("GROQ_API_KEY", "GROQ_KEY"),
+             {"chat": ["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "qwen/qwen3.6-27b", "openai/gpt-oss-20b", "llama-3.1-8b-instant"],
+              "fast": ["llama-3.1-8b-instant", "openai/gpt-oss-20b"],
+              "vision": ["qwen/qwen3.8-27b", "meta-llama/llama-4-maverick-17b-128e-instruct"]}, discover="openai"),
+    # ── PUBLIC, NO KEY, NO ACCOUNT (limits are per server IP, so Zippy rotates across many models) ──
+    Provider("ovhcloud", "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1",
+             _keys("OVH_AI_ENDPOINTS_ACCESS_TOKEN") if _on("USE_OVH") else [],
+             {"chat": ["gpt-oss-120b", "Qwen3-32B", "Meta-Llama-3_3-70B-Instruct", "Mistral-Small-3.2-24B-Instruct-2506",
+                       "gpt-oss-20b"], "fast": ["gpt-oss-20b", "Mistral-Small-3.2-24B-Instruct-2506"]},
+             discover="openai", limit=8, keyless=_on("USE_OVH")),
+    Provider("kilo", "https://ai-gateway.kilo.ai/api/v1", _keys("KILO_API_KEY") if _on("USE_KILO") else [],
+             {"chat": [], "fast": [], "vision": []}, discover="free", limit=5, keyless=_on("USE_KILO"),
+             headers={"HTTP-Referer": "https://zippy-ai.app", "X-Title": "Zippy AI"}),
+    Provider("cerebras", "https://api.cerebras.ai/v1", _keys("CEREBRAS_API_KEY"),
+             {"chat": ["gpt-oss-120b", "qwen-3-235b-a22b-instruct-2507", "llama-3.3-70b"], "fast": ["llama3.1-8b"]},
+             discover="openai"),
+    Provider("gemini", "https://generativelanguage.googleapis.com/v1beta/openai", _keys("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+             {"chat": ["gemini-2.5-flash", "gemini-2.0-flash"], "fast": ["gemini-2.5-flash-lite", "gemini-2.0-flash-lite"],
+              "vision": ["gemini-2.5-flash", "gemini-2.0-flash"]}, discover="openai"),
+    Provider("openrouter", "https://openrouter.ai/api/v1", _keys("OPENROUTER_API_KEY"),
+             {"chat": ["openrouter/free"], "fast": ["openrouter/free"], "vision": ["openrouter/free"]},
+             discover="openrouter", headers={"HTTP-Referer": "https://zippy-ai.app", "X-Title": "Zippy AI"}),
+    Provider("mistral", "https://api.mistral.ai/v1", _keys("MISTRAL_API_KEY"),
+             {"chat": ["mistral-medium-latest", "mistral-small-latest"], "fast": ["mistral-small-latest"],
+              "vision": ["mistral-medium-latest", "mistral-small-latest"]}, discover="openai"),
+    Provider("github", "https://models.github.ai/inference", _keys("GITHUB_MODELS_TOKEN"),
+             {"chat": ["openai/gpt-4.1-mini", "openai/gpt-4o-mini"], "fast": ["openai/gpt-4.1-nano"],
+              "vision": ["openai/gpt-4.1-mini", "openai/gpt-4o-mini"]}),
+    Provider("sambanova", "https://api.sambanova.ai/v1", _keys("SAMBANOVA_API_KEY"),
+             {"chat": ["DeepSeek-V3.1", "Meta-Llama-3.3-70B-Instruct"], "fast": ["Meta-Llama-3.1-8B-Instruct"]},
+             discover="openai"),
+    Provider("blockrun", "https://blockrun.ai/api/v1", [], {"chat": ["nvidia/nemotron-3.5-lightning"],
+             "fast": ["nvidia/nemotron-3.5-lightning"], "vision": []}, discover="free", limit=4, keyless=_on("USE_BLOCKRUN")),
+    Provider("pollinations", "https://text.pollinations.ai", _keys("POLLINATIONS_API_KEY"),
+             {"chat": ["openai"], "fast": ["openai"], "vision": ["openai"]}, chat_path="/openai",
+             keyless=_on("USE_POLLINATIONS_TEXT")),
+    Provider("llm7", "https://api.llm7.io/v1", _keys("LLM7_API_KEY") or (["unused"] if _on("USE_LLM7") else []),
+             {"chat": ["gpt-4o-mini", "deepseek-v3-0324"], "fast": ["gpt-4o-mini"], "vision": ["gpt-4o-mini"]}),
+    Provider("huggingface", "https://router.huggingface.co/v1", _keys("HF_TOKEN"),
+             {"chat": ["openai/gpt-oss-120b", "Qwen/Qwen3-235B-A22B-Instruct-2507"], "fast": ["meta-llama/Llama-3.1-8B-Instruct"],
+              "vision": ["Qwen/Qwen2.5-VL-72B-Instruct"]}, discover="openai"),
+    # Last: Cloudflare's free daily allowance is shared with image generation.
+    Provider("cloudflare", f"https://api.cloudflare.com/client/v4/accounts/{CF_ACC}/ai/v1",
+             _keys("CF_API_TOKEN") if CF_ACC else [],
+             {"chat": ["@cf/openai/gpt-oss-120b", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"],
+              "fast": ["@cf/meta/llama-3.1-8b-instruct-fast"], "vision": ["@cf/meta/llama-4-scout-17b-16e-instruct"]}),
 ]
+PROVIDERS = [p for p in _ALL_PROVIDERS if p.keys]
+print(f"[providers] {', '.join(p.name + ('(public)' if p.keys == [''] else f'×{len(p.keys)}') for p in PROVIDERS)} + AI Horde")
 
-THINK_MODELS = [
+# ── Model auto-discovery: models get retired all the time, so ask each provider ──
+EXCLUDE_RE = re.compile(r'whisper|tts|guard|embed|moderation|imagen|veo|audio|transcri|rerank|orpheus|playai|'
+                        r'safeguard|compound|allam|lyria|live|native|learnlm|aqa|ocr|image-|-image|search|realtime|'
+                        r'robotics|computer-use|banana|diffusion|flux|sdxl|kontext|rank', re.I)
+PREF = {
+    "chat":   [r'gpt-oss-120b', r'qwen-?3', r'deepseek-(v3|chat)', r'gemini-(3|2\.5)[\w.-]*flash(?!-lite)',
+               r'llama-?4-maverick', r'kimi|glm-4', r'llama-3\.3-70b', r'mistral-(large|medium)', r'gpt-4\.1(?!-nano)',
+               r'gemini-2\.0-flash(?!-lite)', r'gpt-oss-20b', r'gemma-?3', r'llama', r'mistral'],
+    "fast":   [r'8b-instant|llama-?3\.1-8b|llama3\.1-8b', r'flash-lite', r'gpt-oss-20b', r'mistral-small', r'nano|mini',
+               r'gemma', r'scout', r'flash'],
+    "vision": [r'qwen3\.8|qwen[\w.-]*vl', r'gemini-(3|2\.5)[\w.-]*flash(?!-lite)', r'maverick|scout', r'gemini',
+               r'pixtral|mistral-(medium|small)', r'gpt-4\.1|gpt-4o', r'gemma-?3', r'vision|[-_]vl\b|llava'],
+}
 
-    {"id": "qwen/qwen3.6-27b",        "name": "Model A"},
-    {"id": "llama-3.1-8b-instant",    "name": "Model B"},
-    {"id": "gemma2-9b-it",            "name": "Model C"},
-    {"id": "llama3-8b-8192",          "name": "Model D"},
-]
+def _rank(ids: list[str], role: str, keep_unmatched: bool = False) -> list[str]:
+    scored = []
+    for i in ids:
+        if EXCLUDE_RE.search(i): continue
+        for n, pat in enumerate(PREF[role]):
+            if re.search(pat, i, re.I): scored.append((n, i)); break
+        else:
+            if keep_unmatched or role == "chat": scored.append((len(PREF[role]), i))
+    return [i for _, i in sorted(scored)]
 
-
-# ─────────────────────────────────────────────────────────────────────
-#  COOLDOWN TRACKER
-#  Tracks when each (key_index, model_id) pair becomes available again.
-# ─────────────────────────────────────────────────────────────────────
-
-# cooldown[(key_idx, model_id)] = unix timestamp when available again
-cooldown: dict[tuple[int, str], float] = {}
-
-def _is_available(key_idx: int, mid: str) -> bool:
-    return time.time() >= cooldown.get((key_idx, mid), 0)
-
-def _mark_limited(key_idx: int, mid: str, wait_sec: float):
-    cooldown[(key_idx, mid)] = time.time() + wait_sec
-    print(f"[rl] key{key_idx} / {mid} blocked {wait_sec:.0f}s")
-
-def _parse_wait(exc: Exception) -> float:
-    """Extract retry-after seconds from Groq rate limit error message."""
+def _discover(p: Provider):
     try:
-        msg = str(exc)
-        m = re.search(r'(?:try again in|retry after)\s*([\d.]+)s', msg, re.IGNORECASE)
-        if m: return float(m.group(1)) + 2
-        m = re.search(r'(\d+)m(\d+)s', msg)
-        if m: return int(m.group(1)) * 60 + int(m.group(2)) + 2
-        m = re.search(r'(\d+)m', msg)
-        if m: return int(m.group(1)) * 60 + 2
-    except Exception:
-        pass
-    return 62.0
+        if p.discover == "free":
+            data = HTTP.get(p.base + "/models", headers=_auth(p.keys[0]), timeout=20).json().get("data", [])
+            def is_free(m):
+                pr = m.get("pricing") or {}
+                return (":free" in str(m.get("id", ""))) or (str(pr.get("prompt")) in ("0", "0.0") and str(pr.get("completion")) in ("0", "0.0")) \
+                       or (not pr and p.name == "blockrun")
+            fm = [m for m in data if m.get("id") and is_free(m)]
+            if not fm: return
+            ids = [m["id"] for m in fm]
+            routers = [i for i in ids if re.search(r'router|auto', i, re.I)]
+            vis = [m["id"] for m in fm if "image" in ((m.get("architecture") or {}).get("input_modalities") or [])
+                   or re.search(r'omni|vl\b|vision', m["id"], re.I)]
+            rest = [i for i in _rank(ids, "chat") if i not in routers]
+            uniq = lambda xs: list(dict.fromkeys(xs))
+            p.models["chat"] = uniq(routers + rest)[:p.limit]
+            p.models["fast"] = uniq(routers + _rank(ids, "fast"))[:2]
+            p.models["vision"] = uniq([i for i in routers if i in vis] + _rank(vis, "vision", keep_unmatched=True))[:3]
+        elif p.discover == "openrouter":
+            data = HTTP.get(p.base + "/models", timeout=20).json().get("data", [])
+            def free(m):
+                pr = m.get("pricing") or {}
+                return str(m.get("id", "")).endswith(":free") or (str(pr.get("prompt")) in ("0", "0.0") and str(pr.get("completion")) in ("0", "0.0"))
+            fm = [m for m in data if free(m) and m.get("id") != "openrouter/free"]
+            ids = [m["id"] for m in fm]
+            vis = [m["id"] for m in fm if "image" in ((m.get("architecture") or {}).get("input_modalities") or [])]
+            p.models["chat"]   = ["openrouter/free"] + _rank(ids, "chat")[:p.limit]
+            p.models["fast"]   = ["openrouter/free"] + _rank(ids, "fast")[:2]
+            p.models["vision"] = ["openrouter/free"] + _rank(vis, "vision", keep_unmatched=True)[:2]
+        elif p.discover == "openai":
+            r = HTTP.get(p.base + "/models", headers=_auth(p.keys[0]), timeout=20)
+            r.raise_for_status()
+            data = r.json().get("data", [])
+            ids = [re.sub(r'^models/', '', m["id"]) for m in data if m.get("id") and m.get("active", True) is not False]
+            if not ids: return
+            p.models["chat"] = _rank(ids, "chat")[:p.limit] or p.models["chat"]
+            p.models["fast"] = _rank(ids, "fast")[:2] or p.models["fast"]
+            p.models["vision"] = _rank(ids, "vision")[:2]
+        else:
+            return
+        print(f"[discover] {p.name}: chat={p.models['chat']} vision={p.models['vision']}")
+    except Exception as e:
+        print(f"[discover] {p.name}: {e} (using built-in model list)")
 
-def _soonest_recovery(models: list[dict]) -> float:
-    """Seconds until any (key, model) pair becomes available. 0 if any is free now."""
+def discover_all():
+    list(EXEC.map(_discover, [p for p in PROVIDERS if p.discover]))
+
+
+# ─────────────────────────────────────────────────────────────────────
+#  COOLDOWNS — (provider, key#, model) → time when usable again
+# ─────────────────────────────────────────────────────────────────────
+cooldown: dict[tuple, float] = {}
+key_dead: dict[tuple, float] = {}
+no_vision: set[tuple] = set()
+
+def _avail(pn, ki, mid) -> bool:
     now = time.time()
-    waits = []
-    for ki in range(len(API_KEYS)):
-        for m in models:
-            until = cooldown.get((ki, m["id"]), 0)
-            waits.append(max(0.0, until - now))
+    return now >= cooldown.get((pn, ki, mid), 0) and now >= key_dead.get((pn, ki), 0)
+
+def _cool(pn, ki, mid, sec):
+    cooldown[(pn, ki, mid)] = time.time() + sec
+    print(f"[rl] {pn}#{ki} / {mid} resting {sec:.0f}s")
+
+def _model_gone(p: Provider, mid: str):
+    for ki in range(len(p.keys)): cooldown[(p.name, ki, mid)] = time.time() + 6 * 3600
+    print(f"[model] {p.name} / {mid} unavailable — skipped for 6h")
+
+def _retry_after(r) -> float:
+    h = r.headers.get("retry-after")
+    if h:
+        try: return min(3600.0, float(h) + 1)
+        except ValueError: pass
+    t = r.text
+    m = re.search(r'(?:try again in|retry after)\s*(?:(\d+)h)?\s*(?:(\d+)m)?\s*([\d.]+)?s?', t, re.I)
+    if m and any(m.groups()):
+        return int(m.group(1) or 0) * 3600 + int(m.group(2) or 0) * 60 + float(m.group(3) or 0) + 2
+    m = re.search(r'"retryDelay"\s*:\s*"(\d+)', t)
+    if m: return float(m.group(1)) + 2
+    return 60.0
+
+def _soonest(role: str) -> float:
+    now, waits = time.time(), []
+    for p in PROVIDERS:
+        for mid in p.models.get(role) or p.models["chat"]:
+            for ki in range(len(p.keys)):
+                waits.append(max(0.0, cooldown.get((p.name, ki, mid), 0) - now, key_dead.get((p.name, ki), 0) - now))
     return min(waits) if waits else 0.0
 
 def fmt_wait(s: float) -> str:
     if s < 5:  return "a few seconds"
     if s < 90: return f"{math.ceil(s)} seconds"
-    return f"{math.ceil(s/60)} minute{'s' if math.ceil(s/60) != 1 else ''}"
+    n = math.ceil(s / 60)
+    return f"{n} minute{'s' if n != 1 else ''}"
+
+THINK_TAG_RE = re.compile(r'<think>.*?</think>|^.*?</think>', re.S | re.I)
+
+def clean_reply(text: str) -> str:
+    """Remove hidden reasoning that some models print."""
+    t = THINK_TAG_RE.sub('', text or '').strip()
+    return "" if t.lower().startswith("<think>") else t
+
+def _content(d: dict) -> str:
+    c = ((d.get("choices") or [{}])[0].get("message") or {}).get("content")
+    if isinstance(c, list):
+        c = "".join(x.get("text", "") for x in c if isinstance(x, dict))
+    return c or ""
+
+MODEL_GONE_RE = re.compile(r'model[^\n]{0,90}?(not found|does not exist|decommission|not available|invalid|unknown|'
+                           r'no longer|not supported|deprecated)|no endpoints found|not a valid model|model_not_found', re.I)
 
 
 # ─────────────────────────────────────────────────────────────────────
-#  CORE CALLER
-#  For each key (0 → 1 → 2), tries every model in order.
-#  Moves to the next key only when ALL models on the current key fail.
-#  Errors are logged internally; the caller never sees model/key names.
+#  CORE CALLER — tries every provider / model / key until one answers
 # ─────────────────────────────────────────────────────────────────────
+def llm(messages: list[dict], role: str = "chat", max_tokens: int = 1500, temperature: float = 0.65,
+        top_p: float = 0.9, max_attempts: int = 40, budget: float = 100.0) -> tuple[str, str]:
+    t_end, attempts = time.time() + budget, 0
+    for p in PROVIDERS:
+        models = p.models.get(role) or ([] if role == "vision" else p.models["chat"])
+        for mid in models:
+            if role == "vision" and (p.name, mid) in no_vision: continue
+            if all(time.time() < key_dead.get((p.name, k), 0) for k in range(len(p.keys))): break
+            for ki, key in enumerate(p.keys):
+                if not _avail(p.name, ki, mid): continue
+                left = t_end - time.time()
+                if attempts >= max_attempts or left < 5: break
+                attempts += 1
+                body = {"model": mid, "messages": messages, "max_tokens": max_tokens,
+                        "temperature": temperature, "top_p": top_p}
+                if p.name == "groq" and "qwen" in mid: body["reasoning_format"] = "hidden"
+                if p.name == "pollinations": body.pop("top_p", None); body["private"] = True
+                try:
+                    r = HTTP.post(p.base + p.chat_path, json=body, timeout=min(60, left),
+                                  headers={**_auth(key), **p.headers})
+                except requests.Timeout:
+                    _cool(p.name, ki, mid, 30); continue
+                except requests.ConnectionError:
+                    key_dead[(p.name, ki)] = time.time() + 60      # service unreachable — skip all its models
+                    print(f"[down] {p.name} unreachable — skipping it for 60s"); break
+                except Exception as e:
+                    print(f"[err] {p.name} / {mid}: {type(e).__name__}"); _cool(p.name, ki, mid, 20); continue
+                if r.status_code == 200:
+                    try: text = clean_reply(_content(r.json()))
+                    except Exception: text = ""
+                    if text:
+                        print(f"[ok] {p.name}#{ki} / {mid}")
+                        return text, f"{p.name}:{mid}"
+                    _cool(p.name, ki, mid, 15); continue
+                msg = r.text[:500]
+                if r.status_code == 429:
+                    _cool(p.name, ki, mid, _retry_after(r))
+                elif r.status_code in (401, 403) and not MODEL_GONE_RE.search(msg):
+                    key_dead[(p.name, ki)] = time.time() + (6 * 3600 if p.keyless and not key else 1800)
+                    print(f"[auth] {p.name}#{ki} refused ({r.status_code}) — key resting 30 min")
+                elif r.status_code in (400, 404, 422) and MODEL_GONE_RE.search(msg):
+                    _model_gone(p, mid); break
+                elif role == "vision" and r.status_code in (400, 415, 422) and re.search(r'image|vision|multimodal|modalit', msg, re.I):
+                    no_vision.add((p.name, mid)); break
+                elif r.status_code in (400, 413):
+                    print(f"[input] {p.name} / {mid}: {msg[:150]}")      # our request was too big etc.
+                else:
+                    _cool(p.name, ki, mid, 20); print(f"[http {r.status_code}] {p.name} / {mid}")
+    raise RuntimeError(f"QUOTA_EXCEEDED|{fmt_wait(_soonest(role))}")
 
-def call_models(
-    messages: list[dict],
-    models: list[dict],
-    max_tokens: int = 700,
-    temperature: float = 0.65,
-    top_p: float = 0.9,
-) -> tuple[str, str]:
-    """
-    Try every model on every key.
-    Returns (reply_text, internal_model_id).
-    Raises RuntimeError with QUOTA_EXCEEDED prefix if everything fails.
-    """
-    for ki, client in enumerate(_clients):
-        for m in models:
-            mid = m["id"]
-            if not _is_available(ki, mid):
-                continue   # this (key, model) is cooling — skip silently
-            try:
-                r = client.chat.completions.create(
-                    model=mid,
-                    messages=messages,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    top_p=top_p,
-                )
-                print(f"[ok] key{ki} / {mid}")
-                return r.choices[0].message.content.strip(), mid
 
-            except RateLimitError as e:
-                wait = _parse_wait(e)
-                _mark_limited(ki, mid, wait)
-                # continue to next model on same key
+# ── Keyless last resort: AI Horde text generation (community GPUs) ──
+HORDE = "https://aihorde.net/api/v2"
+HORDE_HDR = {"Client-Agent": "ZippyAI:3.1:by-Arul-Vethathiri"}
+HORDE_KEY = os.environ.get("AIHORDE_API_KEY", "0000000000")
 
-            except APIStatusError as e:
-                _mark_limited(ki, mid, 15)
-                print(f"[api-err] key{ki} / {mid} → status {e.status_code}")
-                # continue to next model on same key
-
-            except Exception as e:
-                print(f"[err] key{ki} / {mid} → {type(e).__name__}: {e}")
-                # continue to next model on same key
-
-    # Everything exhausted
-    soonest = _soonest_recovery(models)
-    raise RuntimeError(f"QUOTA_EXCEEDED|{fmt_wait(soonest)}")
-
-
-def call_patient(
-    messages: list[dict],
-    models: list[dict],
-    max_tokens: int = 700,
-    temperature: float = 0.65,
-    top_p: float = 0.9,
-    max_wait: float = 50.0,
-) -> tuple[str, str]:
-    """
-    Same as call_models but if everything is rate-limited,
-    waits up to max_wait seconds for the soonest slot and retries once.
-    """
+def horde_text(messages: list[dict], max_len: int = 400, timeout: float = 150) -> str | None:
+    def txt(c):
+        return c if isinstance(c, str) else " ".join(x.get("text", "") for x in (c or []) if isinstance(x, dict))
+    sys_txt = "\n".join(txt(m["content"]) for m in messages if m["role"] == "system")[:1500]
+    convo = [f"{'User' if m['role'] == 'user' else 'Assistant'}: {txt(m['content'])}"
+             for m in messages if m["role"] != "system"]
+    body = "\n".join(convo)[-4500:]
+    prompt = f"{sys_txt}\n\n{body}\nAssistant:"
     try:
-        return call_models(messages, models, max_tokens, temperature, top_p)
+        r = HTTP.post(f"{HORDE}/generate/text/async", timeout=20, headers={**HORDE_HDR, "apikey": HORDE_KEY},
+                      json={"prompt": prompt, "trusted_workers": False, "slow_workers": True,
+                            "params": {"max_length": max_len, "max_context_length": 2048, "temperature": 0.7,
+                                       "stop_sequence": ["\nUser:", "\nuser:"]}})
+        gid = r.json().get("id")
+        if not gid: return None
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            time.sleep(3)
+            s = HTTP.get(f"{HORDE}/generate/text/status/{gid}", headers=HORDE_HDR, timeout=15).json()
+            if s.get("faulted") or s.get("is_possible") is False: return None
+            if s.get("done"):
+                gens = s.get("generations") or []
+                out = clean_reply(gens[0].get("text", "")) if gens else ""
+                out = re.split(r'\n(?:User|user):', out)[0].strip()
+                print("[ok] horde text" if out else "[horde] empty")
+                return out or None
+        HTTP.delete(f"{HORDE}/generate/text/status/{gid}", headers=HORDE_HDR, timeout=10)
+    except Exception as e:
+        print(f"[horde text] {e}")
+    return None
+
+
+def llm_patient(messages, role="chat", max_tokens=1500, temperature=0.65, top_p=0.9, max_wait=40.0):
+    """Never gives up easily: waits for a free slot, then falls back to keyless AI Horde."""
+    try:
+        return llm(messages, role, max_tokens, temperature, top_p)
     except RuntimeError as e:
-        if "QUOTA_EXCEEDED" not in str(e):
-            raise
-        soonest = _soonest_recovery(models)
-        if 0 < soonest <= max_wait:
-            print(f"[patient] waiting {soonest:.0f}s for any slot to free up…")
-            time.sleep(soonest + 1)
-            return call_models(messages, models, max_tokens, temperature, top_p)
-        raise
+        if "QUOTA_EXCEEDED" not in str(e): raise
+    soonest = _soonest(role)
+    if PROVIDERS and 0 < soonest <= max_wait:
+        print(f"[patient] all busy — waiting {soonest:.0f}s")
+        time.sleep(soonest + 1)
+        try:
+            return llm(messages, role, max_tokens, temperature, top_p, budget=60)
+        except RuntimeError:
+            pass
+    if role != "vision":
+        out = horde_text(messages)
+        if out: return out, "horde"
+    raise RuntimeError(f"QUOTA_EXCEEDED|{fmt_wait(_soonest(role))}")
 
 
 # ─────────────────────────────────────────────────────────────────────
-#  WARM-UP
+#  APP
 # ─────────────────────────────────────────────────────────────────────
 def _warm_up():
-    time.sleep(2)
-    for ki, client in enumerate(_clients):
-        try:
-            client.chat.completions.create(
-                model="llama-3.1-8b-instant",
-                messages=[{"role": "user", "content": "hi"}],
-                max_tokens=1,
-            )
-            print(f"[warmup] ✓ key{ki} ready")
-            return   # one successful warm-up is enough
-        except Exception as e:
-            print(f"[warmup] key{ki}: {e}")
+    time.sleep(1)
+    try:
+        discover_all()
+        llm([{"role": "user", "content": "hi"}], "fast", max_tokens=1)
+        print("[warmup] ✓")
+    except Exception as e:
+        print(f"[warmup] {e}")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     threading.Thread(target=_warm_up, daemon=True).start()
+    threading.Thread(target=_janitor, daemon=True).start()
     yield
 
 app = FastAPI(lifespan=lifespan)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 
 # ─────────────────────────────────────────────────────────────────────
-#  THINKING PROMPT
+#  SEARCH DECISION — cheap rules first, AI only when unsure
 # ─────────────────────────────────────────────────────────────────────
+LIVE_RE = re.compile(
+    r'\b(news|latest|today|tonight|yesterday|tomorrow|this (week|month|year)|right now|currently|current|'
+    r'breaking|headlines?|scores?|match|won|winner|results?|elections?|polls?|prices?|rates?|stocks?|'
+    r'share price|sensex|nifty|markets?|weather|forecast|temperature|rain|humidity|bitcoin|btc|ethereum|crypto|'
+    r'gold|silver|platinum|petrol|diesel|exchange rate|usd|inr|dollar|rupee|euro|'
+    r'who is the|ceo of|president of|prime minister|chief minister|released?|launch(ed)?|update|'
+    r'20(2[4-9]|3\d))\b', re.I)
+NO_LIVE_RE = re.compile(
+    r'^\s*(write|code|program|build|create a (function|program|script|class)|debug|fix|refactor|explain|define|'
+    r'translate|solve|calculate|compute|summari[sz]e|paraphrase|rewrite|poem|story|essay|joke|riddle|'
+    r'how (do|does|to)|what is the (meaning|definition|difference)|tell me a)\b', re.I)
+
 def make_think_prompt() -> str:
-    return f"""You are the search decision engine for Zippy AI.
-TODAY IS EXACTLY: {today_str()}
-CURRENT YEAR: {current_year()}
+    return f"""You decide if a question needs LIVE internet data. Today is {today_str()}.
+Output ONLY JSON: {{"needs_search": true/false, "search_query": "short web query or empty", "reasoning": "one sentence"}}
+Search for: prices, rates, weather, scores, news, elections, current office holders, new releases, anything from {current_year()-1}-{current_year()}.
+No search for: chat, coding, maths, timeless science, history before {current_year()-2}, creative writing, definitions, grammar.
+When unsure → search."""
 
-Read the user message and decide: does answering it need LIVE internet data?
-
-Output ONLY raw JSON:
-{{
-  "needs_search": true or false,
-  "search_query": "short optimised query, empty if false",
-  "reasoning": "one sentence"
-}}
-
-SEARCH NEEDED (needs_search: true):
-• Any price: crypto, stocks, gold, silver, platinum, oil
-• Petrol / diesel / fuel prices anywhere
-• Currency exchange rates (USD/INR, dollar, forex)
-• Weather or forecast for any city
-• Sports scores, match results, tournament winners
-• Recent or breaking news, current events
-• Elections, government changes, political events
-• "Who is the current X" — any active role
-• Software releases: "latest version", "new update"
-• Questions mentioning today / now / currently / latest / this week / 2024 / 2025 / 2026
-• Any ongoing situation or event from 2023–{current_year()}
-
-NO SEARCH NEEDED (needs_search: false):
-• Normal conversation: greetings, jokes, small talk
-• Pure coding: syntax, algorithms, how to write code
-• Math problems and calculations
-• Science theory (concepts that don't change)
-• History before 2023
-• Creative writing: poems, essays, stories
-• Definitions of stable concepts
-• Grammar and translation
-
-When in doubt → search.
-
-JSON ONLY:"""
-
-
-def run_thinking(user_input: str, timeout: float = 9.0) -> dict:
+def run_thinking(q: str, timeout: float = 7.0) -> dict:
     box: list[dict] = []
-
     def _call():
         try:
-            raw, _ = call_models(
-                [{"role": "system", "content": make_think_prompt()},
-                 {"role": "user",   "content": user_input}],
-                THINK_MODELS, max_tokens=130, temperature=0.0, top_p=1.0,
-            )
-            raw = re.sub(r"```(?:json)?|```", "", raw).strip()
-            match = re.search(r'\{.*?\}', raw, re.DOTALL)
-            if match:
-                p = json.loads(match.group(0))
-                if isinstance(p.get("needs_search"), bool):
-                    box.append(p)
+            raw, _ = llm([{"role": "system", "content": make_think_prompt()},
+                          {"role": "user", "content": q[:600]}],
+                         "fast", max_tokens=120, temperature=0.0, top_p=1.0, max_attempts=4, budget=8)
+            m = re.search(r'\{.*\}', re.sub(r"```(?:json)?|```", "", raw), re.S)
+            if m:
+                p = json.loads(m.group(0))
+                if isinstance(p.get("needs_search"), bool): box.append(p)
         except Exception as e:
-            print(f"[think] err: {e}")
+            print(f"[think] {e}")
+    t = threading.Thread(target=_call, daemon=True); t.start(); t.join(timeout)
+    return box[0] if box else {"needs_search": False, "search_query": "", "reasoning": "Answered from knowledge."}
 
-    t = threading.Thread(target=_call, daemon=True)
-    t.start()
-    t.join(timeout=timeout)
-
-    if box:
-        r = box[0]
-        print(f"[think] search={r['needs_search']} q='{r.get('search_query','')}'")
+def decide_search(q: str, hint) -> dict:
+    live, nolive = bool(LIVE_RE.search(q)), bool(NO_LIVE_RE.search(q))
+    words = len(q.split())
+    if nolive and not live:
+        return {"needs_search": False, "search_query": "", "reasoning": "Answerable without live data."}
+    if live and words <= 14:
+        return {"needs_search": True, "search_query": q[:140], "reasoning": "Needs current information."}
+    if live or hint is True:
+        r = run_thinking(q)                                  # long question → let AI write a good query
+        if not r.get("needs_search") and live:
+            r = {"needs_search": True, "search_query": q[:140], "reasoning": "Needs current information."}
         return r
-    print("[think] timed out — default: no search")
-    return {"needs_search": False, "search_query": "", "reasoning": "Timed out."}
+    if words <= 4:
+        return {"needs_search": False, "search_query": "", "reasoning": "Short conversational message."}
+    return run_thinking(q)
 
 
 # ─────────────────────────────────────────────────────────────────────
 #  SEARCH SOURCES
 # ─────────────────────────────────────────────────────────────────────
-BASE_H = {
-    "User-Agent": "Mozilla/5.0 (compatible; ZippyAI/2.0)",
-    "Accept":     "application/json, text/html, */*",
-}
-
 _fx: dict = {"rate": None, "ts": 0.0}
 
 def get_usd_inr() -> float:
-    if time.time() - _fx["ts"] < 300 and _fx["rate"]:
-        return _fx["rate"]
+    if time.time() - _fx["ts"] < 300 and _fx["rate"]: return _fx["rate"]
     try:
-        r = requests.get("https://open.er-api.com/v6/latest/USD",
-                         headers=BASE_H, timeout=6)
-        r.raise_for_status()
-        rate = float(r.json()["rates"]["INR"])
-        _fx.update({"rate": rate, "ts": time.time()})
-        return rate
+        r = HTTP.get("https://open.er-api.com/v6/latest/USD", timeout=6); r.raise_for_status()
+        rate = float(r.json()["rates"]["INR"]); _fx.update(rate=rate, ts=time.time()); return rate
     except Exception as e:
-        print(f"[fx] {e}")
-        return _fx.get("rate") or 83.5
-
+        print(f"[fx] {e}"); return _fx.get("rate") or 85.0
 
 def _f(val, pre="$", dp=2) -> str:
     if not isinstance(val, (int, float)): return "N/A"
-    return f"{pre}{val:,.{dp}f}" if val >= 0.01 else f"{pre}{val:.6f}"
-
+    return f"{pre}{val:,.{dp}f}" if abs(val) >= 0.01 else f"{pre}{val:.6f}"
 
 # ── CRYPTO ────────────────────────────────────────────────────────────
-CRYPTO_CG = {
-    "bitcoin":"bitcoin","btc":"bitcoin","ethereum":"ethereum","eth":"ethereum",
-    "dogecoin":"dogecoin","doge":"dogecoin","solana":"solana","sol":"solana",
-    "bnb":"binancecoin","xrp":"ripple","ripple":"ripple","cardano":"cardano",
-    "ada":"cardano","litecoin":"litecoin","ltc":"litecoin","polkadot":"polkadot",
-    "dot":"polkadot","shib":"shiba-inu","shiba":"shiba-inu","tron":"tron",
-    "trx":"tron","avax":"avalanche-2","avalanche":"avalanche-2",
-    "matic":"matic-network","polygon":"matic-network","pepe":"pepe",
-}
-CRYPTO_CC = {
-    "bitcoin":"BTC","btc":"BTC","ethereum":"ETH","eth":"ETH",
-    "dogecoin":"DOGE","doge":"DOGE","solana":"SOL","sol":"SOL",
-    "bnb":"BNB","xrp":"XRP","ripple":"XRP","cardano":"ADA","ada":"ADA",
-    "litecoin":"LTC","ltc":"LTC","polkadot":"DOT","dot":"DOT",
-    "shib":"SHIB","shiba":"SHIB","tron":"TRX","trx":"TRX",
-    "avax":"AVAX","avalanche":"AVAX","matic":"MATIC","polygon":"MATIC",
-}
+CRYPTO_CG = {"bitcoin":"bitcoin","btc":"bitcoin","ethereum":"ethereum","eth":"ethereum","dogecoin":"dogecoin",
+             "doge":"dogecoin","solana":"solana","sol":"solana","bnb":"binancecoin","xrp":"ripple","ripple":"ripple",
+             "cardano":"cardano","ada":"cardano","litecoin":"litecoin","ltc":"litecoin","polkadot":"polkadot",
+             "shib":"shiba-inu","shiba":"shiba-inu","tron":"tron","trx":"tron","avax":"avalanche-2",
+             "avalanche":"avalanche-2","polygon":"matic-network","pepe":"pepe","toncoin":"the-open-network"}
+CRYPTO_CC = {"bitcoin":"BTC","btc":"BTC","ethereum":"ETH","eth":"ETH","dogecoin":"DOGE","doge":"DOGE","solana":"SOL",
+             "sol":"SOL","bnb":"BNB","xrp":"XRP","ripple":"XRP","cardano":"ADA","ada":"ADA","litecoin":"LTC",
+             "ltc":"LTC","polkadot":"DOT","shib":"SHIB","shiba":"SHIB","tron":"TRX","trx":"TRX","avax":"AVAX",
+             "avalanche":"AVAX","polygon":"MATIC","pepe":"PEPE"}
 
-def search_crypto(q: str) -> dict | None:
-    lo = q.lower()
-    cg = list({v for k, v in CRYPTO_CG.items() if k in lo})
-    cc = list({v for k, v in CRYPTO_CC.items() if k in lo})
+def _words(q: str) -> set[str]:
+    return set(re.findall(r'[a-z]+', q.lower()))
+
+def search_crypto(q: str):
+    w = _words(q)
+    cg = sorted({v for k, v in CRYPTO_CG.items() if k in w})
+    cc = sorted({v for k, v in CRYPTO_CC.items() if k in w})
     if not cg: return None
     try:
-        r = requests.get(
-            "https://api.coingecko.com/api/v3/simple/price",
-            params={"ids": ",".join(cg), "vs_currencies": "usd,inr",
-                    "include_24hr_change": "true", "include_market_cap": "true",
-                    "include_24hr_vol": "true"},
-            headers=BASE_H, timeout=8)
-        r.raise_for_status()
-        data = r.json()
+        r = HTTP.get("https://api.coingecko.com/api/v3/simple/price",
+                     params={"ids": ",".join(cg), "vs_currencies": "usd,inr", "include_24hr_change": "true",
+                             "include_market_cap": "true", "include_24hr_vol": "true"}, timeout=7)
+        r.raise_for_status(); data = r.json()
         if data:
             lines = []
-            for cid, info in data.items():
-                usd  = info.get("usd"); inr = info.get("inr")
-                chg  = info.get("usd_24h_change")
-                mcap = info.get("usd_market_cap"); vol = info.get("usd_24h_vol")
-                lines.append(
-                    f"• {cid.capitalize()} — {now_utc_str()}\n"
-                    f"  Price:      {_f(usd)} USD  /  {_f(inr, '₹')} INR\n"
-                    f"  24h Change: {f'{chg:+.2f}%' if chg is not None else 'N/A'}\n"
-                    f"  Market Cap: {_f(mcap) if mcap else 'N/A'}\n"
-                    f"  24h Volume: {_f(vol) if vol else 'N/A'}")
-            print("[crypto] CoinGecko ✓")
-            return {"source": "CoinGecko (live)", "title": "Live Crypto Prices",
+            for cid, i in data.items():
+                chg = i.get("usd_24h_change")
+                lines.append(f"• {cid.capitalize()} — {now_str()}\n"
+                             f"  Price: {_f(i.get('usd'))} USD / {_f(i.get('inr'), '₹')} INR\n"
+                             f"  24h change: {f'{chg:+.2f}%' if chg is not None else 'N/A'}\n"
+                             f"  Market cap: {_f(i.get('usd_market_cap'))}  |  24h volume: {_f(i.get('usd_24h_vol'))}")
+            return {"source": "CoinGecko", "site": "coingecko.com", "title": "Live crypto prices",
                     "url": "https://www.coingecko.com", "content": "\n\n".join(lines)}
     except Exception as e:
         print(f"[crypto] CoinGecko: {e}")
     if cc:
         try:
-            r = requests.get(
-                "https://min-api.cryptocompare.com/data/pricemultifull",
-                params={"fsyms": ",".join(cc), "tsyms": "USD,INR"},
-                headers=BASE_H, timeout=8)
-            r.raise_for_status()
-            raw = r.json().get("RAW", {})
+            r = HTTP.get("https://min-api.cryptocompare.com/data/pricemultifull",
+                         params={"fsyms": ",".join(cc), "tsyms": "USD,INR"}, timeout=7)
+            r.raise_for_status(); raw = r.json().get("RAW", {})
             if raw:
-                lines = []
-                for sym, mkt in raw.items():
-                    u = mkt.get("USD", {}); n = mkt.get("INR", {})
-                    pu = u.get("PRICE"); pi = n.get("PRICE")
-                    chg = u.get("CHANGEPCT24HOUR")
-                    lines.append(
-                        f"• {sym} — {now_utc_str()}\n"
-                        f"  Price:      {_f(pu)} USD  /  {_f(pi, '₹')} INR\n"
-                        f"  24h Change: {f'{chg:+.2f}%' if isinstance(chg, (int, float)) else 'N/A'}")
-                print("[crypto] CryptoCompare ✓")
-                return {"source": "CryptoCompare (live)", "title": "Live Crypto Prices",
+                lines = [f"• {s} — {now_str()}\n  Price: {_f(m['USD'].get('PRICE'))} USD / "
+                         f"{_f(m['INR'].get('PRICE'), '₹')} INR\n  24h change: "
+                         f"{m['USD'].get('CHANGEPCT24HOUR', 0):+.2f}%" for s, m in raw.items()]
+                return {"source": "CryptoCompare", "site": "cryptocompare.com", "title": "Live crypto prices",
                         "url": "https://www.cryptocompare.com", "content": "\n\n".join(lines)}
         except Exception as e:
             print(f"[crypto] CryptoCompare: {e}")
     return None
 
-
 # ── METALS ────────────────────────────────────────────────────────────
-def search_metals(q: str) -> dict | None:
-    lo = q.lower()
-    metals = [m for m in ["gold", "silver", "platinum", "palladium"] if m in lo]
-    if not metals: return None
-    try:
-        r = requests.get("https://api.metals.live/v1/spot", headers=BASE_H, timeout=8)
-        r.raise_for_status()
-        spot = r.json()
-        if isinstance(spot, list) and spot: spot = spot[0]
-        if not isinstance(spot, dict): return None
-        usd_inr = get_usd_inr()
-        TROY = 31.1035
-        lines = []
-        for metal in metals:
-            oz = spot.get(metal)
-            if oz is None: continue
-            oz = float(oz)
-            oz_inr    = oz * usd_inr
-            per_g_inr = oz_inr / TROY
-            lines.append(
-                f"• {metal.capitalize()} — spot price {now_utc_str()}\n"
-                f"  International: {_f(oz)} USD / troy oz  |  {_f(oz_inr, '₹')} INR / troy oz\n"
-                f"  India — per gram:  {_f(per_g_inr, '₹')}\n"
-                f"  India — per 10g:   {_f(per_g_inr * 10, '₹')}\n"
-                f"  India — per 100g:  {_f(per_g_inr * 100, '₹')}\n"
-                f"  India — per kg:    {_f(per_g_inr * 1000, '₹')}\n"
-                f"  (Retail prices include making charges/GST — add 5–15%)\n"
-                f"  (USD/INR rate used: {usd_inr:.2f})")
-        if not lines: return None
-        print(f"[metals] ✓ {metals}")
-        return {"source": "metals.live + open.er-api.com (live)", "title": "Live Metal Prices",
-                "url": "https://metals.live", "content": "\n\n".join(lines)}
-    except Exception as e:
-        print(f"[metals] {e}"); return None
+METAL_SYM = {"gold": "XAU", "silver": "XAG", "platinum": "XPT", "palladium": "XPD"}
 
+def _metal_spot(metal: str):
+    try:   # gold-api.com — free, no key
+        r = HTTP.get(f"https://api.gold-api.com/price/{METAL_SYM[metal]}", timeout=6); r.raise_for_status()
+        p = r.json().get("price")
+        if p: return float(p)
+    except Exception as e:
+        print(f"[metals] gold-api {metal}: {e}")
+    try:
+        r = HTTP.get("https://api.metals.live/v1/spot", timeout=6); r.raise_for_status()
+        spot = r.json(); spot = spot[0] if isinstance(spot, list) and spot else spot
+        if isinstance(spot, dict) and spot.get(metal): return float(spot[metal])
+    except Exception as e:
+        print(f"[metals] metals.live: {e}")
+    return None
+
+def search_metals(q: str):
+    metals = [m for m in METAL_SYM if m in _words(q)]
+    if not metals: return None
+    usd_inr, TROY, lines = get_usd_inr(), 31.1035, []
+    for metal in metals:
+        oz = _metal_spot(metal)
+        if oz is None: continue
+        g = oz * usd_inr / TROY
+        lines.append(f"• {metal.capitalize()} spot — {now_str()}\n"
+                     f"  International: {_f(oz)} USD / troy oz\n"
+                     f"  India (spot, before duty & GST): {_f(g, '₹')} per gram | {_f(g*10, '₹')} per 10 g | "
+                     f"{_f(g*1000, '₹')} per kg\n"
+                     f"  (Indian retail prices are higher: import duty + 3% GST + making charges.)\n"
+                     f"  (USD/INR used: {usd_inr:.2f})")
+    if not lines: return None
+    return {"source": "gold-api.com + open.er-api.com", "site": "gold-api.com", "title": "Live metal prices",
+            "url": "https://gold-api.com", "content": "\n\n".join(lines)}
 
 # ── FOREX ─────────────────────────────────────────────────────────────
-FX_NAMES = {
-    "dollar": "USD", "usd": "USD", "us dollar": "USD", "american dollar": "USD",
-    "rupee": "INR", "inr": "INR", "indian rupee": "INR",
-    "euro": "EUR", "eur": "EUR",
-    "pound": "GBP", "gbp": "GBP", "sterling": "GBP",
-    "yen": "JPY", "jpy": "JPY", "japanese yen": "JPY",
-    "yuan": "CNY", "cny": "CNY", "chinese yuan": "CNY",
-    "aud": "AUD", "australian dollar": "AUD",
-    "cad": "CAD", "canadian dollar": "CAD",
-    "sgd": "SGD", "singapore dollar": "SGD",
-    "aed": "AED", "dirham": "AED", "uae": "AED",
-    "chf": "CHF", "swiss franc": "CHF",
-}
-FX_TRIGGER = {"forex", "exchange rate", "currency", "dollar", "rupee", "euro",
-              "pound", "usd", "inr", "eur", "gbp", "jpy", "cny", "aud", "cad",
-              "sgd", "aed", "to inr", "to usd", "to rupee", "conversion", "convert"}
+FX_NAMES = {"dollar":"USD","usd":"USD","rupee":"INR","rupees":"INR","inr":"INR","euro":"EUR","eur":"EUR",
+            "pound":"GBP","gbp":"GBP","sterling":"GBP","yen":"JPY","jpy":"JPY","yuan":"CNY","cny":"CNY",
+            "aud":"AUD","cad":"CAD","sgd":"SGD","aed":"AED","dirham":"AED","chf":"CHF","franc":"CHF",
+            "riyal":"SAR","sar":"SAR","ringgit":"MYR","myr":"MYR"}
+FX_TRIGGER = {"forex","exchange","currency","conversion","convert"} | set(FX_NAMES)
 
-def search_forex(q: str) -> dict | None:
-    lo = q.lower()
-    if not any(w in lo for w in FX_TRIGGER): return None
-    frm = to = None
-    m = re.search(r'(\w[\w\s]*?)\s+to\s+(\w[\w\s]*?)(?:\s+rate|\s+price|\s+exchange|\?|$)', lo)
-    if m:
-        frm = FX_NAMES.get(m.group(1).strip())
-        to  = FX_NAMES.get(m.group(2).strip())
-    if not frm:
-        for name, code in FX_NAMES.items():
-            if name in lo and code != "INR":
-                frm = code; to = "INR"; break
-    if not frm: frm = "USD"
-    if not to:  to  = "INR"
+def search_forex(q: str):
+    w = re.findall(r'[a-z]+', q.lower())
+    if not FX_TRIGGER & set(w): return None
+    if "gold" in w or "silver" in w or any(c in w for c in CRYPTO_CG): return None
+    codes = [FX_NAMES[x] for x in w if x in FX_NAMES]
+    frm = codes[0] if codes else "USD"
+    to  = next((c for c in codes[1:] if c != frm), "INR" if frm != "INR" else "USD")
     try:
-        r = requests.get(f"https://open.er-api.com/v6/latest/{frm}",
-                         headers=BASE_H, timeout=7)
-        r.raise_for_status()
-        data  = r.json()
-        rates = data.get("rates", {})
-        upd   = data.get("time_last_update_utc", now_utc_str())
-        show  = [to] + [c for c in ["USD", "INR", "EUR", "GBP", "JPY", "AED"]
-                        if c not in (frm, to)][:4]
-        lines = [f"Currency: {frm} — as of {upd}"]
-        for c in show:
-            v = rates.get(c)
-            if v: lines.append(f"  1 {frm} = {v:,.4f} {c}")
-        print(f"[forex] ✓ {frm}")
-        return {"source": "Open Exchange Rates (live)", "title": f"Rate: {frm}",
-                "url": "https://open.er-api.com", "content": "\n".join(lines)}
+        r = HTTP.get(f"https://open.er-api.com/v6/latest/{frm}", timeout=6); r.raise_for_status()
+        d = r.json(); rates = d.get("rates", {})
+        show = [to] + [c for c in ["USD", "INR", "EUR", "GBP", "AED", "JPY"] if c not in (frm, to)][:4]
+        lines = [f"Currency {frm} — updated {d.get('time_last_update_utc', now_str())}"]
+        lines += [f"  1 {frm} = {rates[c]:,.4f} {c}" for c in show if rates.get(c)]
+        return {"source": "Open Exchange Rates", "site": "open.er-api.com", "title": f"Exchange rate {frm}",
+                "url": "https://www.exchangerate-api.com", "content": "\n".join(lines)}
     except Exception as e:
         print(f"[forex] {e}"); return None
 
+# ── FUEL ──────────────────────────────────────────────────────────────
+def search_fuel(q: str):
+    if not {"petrol", "diesel", "fuel", "lpg", "cng", "gasoline"} & _words(q): return None
+    return {"source": "Guidance (no live fuel API)", "site": "iocl.com", "title": "Petrol/Diesel prices",
+            "url": "https://iocl.com/petrol-diesel-price",
+            "content": "No real-time API exists for Indian city-wise fuel prices. Say so honestly, mention prices "
+                       "differ by city, and point to iocl.com/petrol-diesel-price or the HPCL/BPCL apps. "
+                       "DO NOT state a specific per-litre price as today's fact."}
 
-# ── PETROL / DIESEL ───────────────────────────────────────────────────
-FUEL_WORDS = {"petrol", "diesel", "fuel", "lpg", "cng", "gas price", "gasoline"}
+# ── WEATHER (Open-Meteo, free/no key → wttr.in fallback) ──────────────
+WX_WORDS = {"weather","temperature","forecast","humidity","rain","raining","wind","hot","cold","sunny","storm",
+            "monsoon","umbrella","cyclone","snow","climate"}
+WMO = {0:"Clear",1:"Mostly clear",2:"Partly cloudy",3:"Overcast",45:"Fog",48:"Fog",51:"Light drizzle",53:"Drizzle",
+       55:"Heavy drizzle",61:"Light rain",63:"Rain",65:"Heavy rain",80:"Rain showers",81:"Rain showers",
+       82:"Violent showers",95:"Thunderstorm",96:"Thunderstorm + hail",99:"Thunderstorm + hail",71:"Light snow",
+       73:"Snow",75:"Heavy snow"}
+_STOP = r'\b(today|tomorrow|now|currently|this|next|week|weekend|month|like|is|the|a|an|will|it|be|going|to|please)\b'
 
-def search_fuel(q: str) -> dict | None:
-    if not any(w in q.lower() for w in FUEL_WORDS): return None
-    content = (
-        f"FUEL PRICE DATA — {now_utc_str()}\n\n"
-        "IMPORTANT: No real-time API for Indian city-wise petrol/diesel prices.\n\n"
-        "Tell the user:\n"
-        "• Petrol prices in India vary by city and change on the 1st of each month.\n"
-        "• Typical range (early 2026): ₹94–₹106/litre petrol, ₹87–₹95/litre diesel.\n"
-        "• For the exact price in their city, check:\n"
-        "  - Indian Oil: https://iocl.com\n"
-        "  - HP Petrol: https://hindustanpetroleum.com\n"
-        "  - Google: 'petrol price [city] today'\n\n"
-        "DO NOT state any specific per-litre price as current fact."
-    )
-    print("[fuel] returning guidance notice")
-    return {"source": "Guidance only — no live fuel API", "title": "Petrol/Diesel Prices",
-            "url": "https://iocl.com", "content": content}
-
-
-# ── WEATHER ───────────────────────────────────────────────────────────
-def _city(q: str) -> str | None:
-    lo = q.lower()
-    if not any(w in lo for w in {"weather", "temperature", "forecast", "humidity",
-                                  "rain", "wind", "climate", "hot", "cold", "sunny"}):
-        return None
-    for pat in [
-        r'weather\s+(?:in|at|for|of)?\s*([A-Za-z][A-Za-z\s]{1,24})',
-        r'([A-Za-z][A-Za-z\s]{1,24})\s+weather',
-        r'(?:temperature|forecast)\s+(?:in|of|at)?\s*([A-Za-z][A-Za-z\s]{1,24})',
-    ]:
-        m = re.search(pat, q, re.IGNORECASE)
+def _city(q: str):
+    if not WX_WORDS & _words(q): return None
+    for pat, flags in [(r'(?:weather|temperature|forecast|rain|humidity|climate)\s+(?:in|at|for|of|near)\s+([A-Za-z][A-Za-z .]{1,30})', re.I),
+                       (r'\b(?:in|at|for)\s+([A-Z][a-zA-Z]+(?:\s[A-Z][a-zA-Z]+)?)', 0),
+                       (r'([A-Za-z][A-Za-z ]{1,24})\s+(?:weather|temperature|forecast)', re.I)]:
+        m = re.search(pat, q, flags)
         if m:
-            c = re.sub(r'\b(today|now|currently|like|is|the|a|an)\b', '',
-                       m.group(1), flags=re.IGNORECASE).strip()
-            if len(c) > 1: return c
+            c = re.sub(_STOP, '', m.group(1), flags=re.I)
+            c = re.sub(r'[^A-Za-z ]', ' ', c).strip()
+            c = re.sub(r'\s+', ' ', c)
+            if pat.startswith('([A-Za-z]'): c = c.split()[-1] if c.split() else ""
+            if len(c) > 1: return c.title()
     return None
 
-def search_weather(q: str) -> dict | None:
+def _open_meteo(city: str):
+    g = HTTP.get("https://geocoding-api.open-meteo.com/v1/search", params={"name": city, "count": 1}, timeout=6).json()
+    loc = (g.get("results") or [None])[0]
+    if not loc: return None
+    f = HTTP.get("https://api.open-meteo.com/v1/forecast", params={
+        "latitude": loc["latitude"], "longitude": loc["longitude"], "timezone": "auto", "forecast_days": 7,
+        "current": "temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code,precipitation",
+        "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum"},
+        timeout=7).json()
+    c, d = f["current"], f["daily"]
+    name = f"{loc['name']}, {loc.get('admin1', '')} {loc.get('country', '')}".replace(" ,", ",").strip()
+    days = [f"  {d['time'][i]}: {WMO.get(d['weather_code'][i], 'Mixed')}, {d['temperature_2m_min'][i]:.0f}–"
+            f"{d['temperature_2m_max'][i]:.0f}°C, chance of rain {d['precipitation_probability_max'][i] or 0}%, "
+            f"rain {d['precipitation_sum'][i] or 0} mm" for i in range(len(d["time"]))]
+    content = (f"Weather in {name} — {now_str()}\n"
+               f"  Now: {WMO.get(c['weather_code'], 'Mixed')}, {c['temperature_2m']}°C (feels {c['apparent_temperature']}°C), "
+               f"humidity {c['relative_humidity_2m']}%, wind {c['wind_speed_10m']} km/h\n\n7-day forecast:\n" + "\n".join(days))
+    return {"source": "Open-Meteo", "site": "open-meteo.com", "title": f"Weather in {loc['name']}",
+            "url": f"https://open-meteo.com/en/docs#latitude={loc['latitude']}&longitude={loc['longitude']}",
+            "content": content}
+
+def search_weather(q: str):
     city = _city(q)
     if not city: return None
     try:
-        r = requests.get(f"https://wttr.in/{requests.utils.quote(city)}",
-                         params={"format": "j1"},
-                         headers={"User-Agent": "ZippyAI/2.0"}, timeout=8)
-        r.raise_for_status()
-        d        = r.json()
-        cur      = d["current_condition"][0]
-        desc     = cur.get("weatherDesc", [{}])[0].get("value", "N/A")
-        temp_c   = cur.get("temp_C", "N/A"); temp_f = cur.get("temp_F", "N/A")
-        feels    = cur.get("FeelsLikeC", "N/A"); humidity = cur.get("humidity", "N/A")
-        wind     = cur.get("windspeedKmph", "N/A"); uv = cur.get("uvIndex", "N/A")
-        fc = []
-        for day in d.get("weather", [])[:3]:
-            date  = day.get("date", "")
-            maxc  = day.get("maxtempC", "N/A"); minc = day.get("mintempC", "N/A")
-            desc2 = (day.get("hourly") or [{}])[4].get(
-                "weatherDesc", [{}])[0].get("value", "N/A")
-            fc.append(f"  {date}: {desc2}, {minc}°C – {maxc}°C")
-        content = (
-            f"Weather in {city} — {now_utc_str()}:\n"
-            f"  Condition:   {desc}\n"
-            f"  Temperature: {temp_c}°C ({temp_f}°F)\n"
-            f"  Feels like:  {feels}°C\n"
-            f"  Humidity:    {humidity}%\n"
-            f"  Wind:        {wind} km/h\n"
-            f"  UV Index:    {uv}\n\n"
-            f"3-Day Forecast:\n" + "\n".join(fc))
-        print(f"[weather] ✓ {city}")
-        return {"source": "wttr.in (live)", "title": f"Weather in {city}",
-                "url": f"https://wttr.in/{city}", "content": content}
+        r = _open_meteo(city)
+        if r: return r
     except Exception as e:
-        print(f"[weather] {e}"); return None
+        print(f"[weather] open-meteo: {e}")
+    try:
+        d = HTTP.get(f"https://wttr.in/{quote(city)}", params={"format": "j1"}, timeout=8).json()
+        cur = d["current_condition"][0]
+        fc = [f"  {x['date']}: {x['mintempC']}–{x['maxtempC']}°C" for x in d.get("weather", [])[:3]]
+        return {"source": "wttr.in", "site": "wttr.in", "title": f"Weather in {city}", "url": f"https://wttr.in/{quote(city)}",
+                "content": f"Weather in {city} — {now_str()}: {cur['weatherDesc'][0]['value']}, {cur['temp_C']}°C, "
+                           f"humidity {cur['humidity']}%\n" + "\n".join(fc)}
+    except Exception as e:
+        print(f"[weather] wttr: {e}"); return None
 
-
-# ── NEWS ──────────────────────────────────────────────────────────────
+# ── NEWS (parallel RSS, trusted-source filter) ────────────────────────
 NEWS_MAX_AGE_DAYS = 7
 
-def _article_age_days(pub_date_str: str) -> float:
-    if not pub_date_str: return 999
-    try:
-        dt  = parsedate_to_datetime(pub_date_str).astimezone(timezone.utc)
-        age = (_utc_now() - dt).total_seconds() / 86400
-        return max(0.0, age)
-    except Exception:
-        return 999
+def _host(url: str) -> str:
+    try: return (urlparse(url).hostname or "").removeprefix("www.")
+    except Exception: return ""
 
-def _fetch_rss(url: str, src: str, keywords: list[str], max_items: int = 20) -> list[dict]:
+def _age_days(pub: str) -> float:
+    try: return max(0.0, (datetime.now(timezone.utc) - parsedate_to_datetime(pub).astimezone(timezone.utc)).total_seconds() / 86400)
+    except Exception: return 999
+
+def _fetch_rss(url: str, feed_name: str, keywords: list[str], need_match: bool) -> list[dict]:
     try:
-        r = requests.get(
-            url,
-            headers={**BASE_H, "Accept": "application/rss+xml,text/xml,*/*"},
-            timeout=9)
-        r.raise_for_status()
-        root = ET.fromstring(r.content)
-        out  = []
-        for item in root.findall(".//item")[:max_items]:
+        r = HTTP.get(url, headers={"Accept": "application/rss+xml,text/xml,*/*"}, timeout=8); r.raise_for_status()
+        root, out = ET.fromstring(r.content), []
+        for item in root.findall(".//item")[:30]:
             title = (item.findtext("title") or "").strip()
-            link  = (item.findtext("link")  or "").strip()
+            link  = (item.findtext("link") or "").strip()
             pub   = (item.findtext("pubDate") or "").strip()
-            src_e = (item.findtext("source") or src).strip()
-            desc  = re.sub(r'<[^>]+>', '', (item.findtext("description") or "")).strip()
-            title_clean = re.sub(r'\s*-\s*[^-]{3,45}$', '', title).strip() or title
-            age   = _article_age_days(pub)
+            desc  = re.sub(r'<[^>]+>', ' ', item.findtext("description") or "")
+            desc  = re.sub(r'\s+', ' ', desc).strip()
+            src   = item.find("source")
+            outlet = (src.text.strip() if src is not None and src.text else feed_name)
+            site   = _host(src.get("url")) if src is not None and src.get("url") else _host(link)
+            title  = re.sub(r'\s+-\s+[^-]{2,60}$', '', title).strip() or title
+            age    = _age_days(pub)
             if age > NEWS_MAX_AGE_DAYS: continue
-            score = sum(1 for kw in keywords if kw.lower() in (title + desc).lower())
-            if title_clean:
-                out.append({"title": title_clean, "desc": desc[:280],
-                            "pub": pub, "source": src_e, "link": link,
-                            "score": score, "age": age})
+            score = sum(1 for k in keywords if k in (title + " " + desc).lower())
+            if need_match and score == 0: continue
+            if title:
+                out.append({"title": title, "desc": desc[:260] if desc.lower() != title.lower() else "",
+                            "pub": pub, "outlet": outlet, "site": site, "link": link, "score": score, "age": age})
         return out
     except Exception as e:
-        print(f"[rss] {src}: {e}"); return []
+        print(f"[rss] {feed_name}: {e}"); return []
 
-NEWS_FEEDS = [
-    ("Google News",    "https://news.google.com/rss/search?hl=en-US&gl=US&ceid=US:en&q={q}"),
-    ("Times of India", "https://timesofindia.indiatimes.com/rssfeedstopstories.cms"),
-    ("The Hindu",      "https://www.thehindu.com/news/feeder/default.rss"),
-    ("Al Jazeera",     "https://www.aljazeera.com/xml/rss/all.xml"),
-    ("BBC Technology", "https://feeds.bbci.co.uk/news/technology/rss.xml"),
-]
+FIXED_FEEDS = [("The Hindu", "https://www.thehindu.com/news/national/feeder/default.rss"),
+               ("BBC News",  "https://feeds.bbci.co.uk/news/world/rss.xml"),
+               ("Al Jazeera","https://www.aljazeera.com/xml/rss/all.xml")]
+STOPWORDS = {"the","what","whats","is","are","was","latest","news","today","about","from","with","this","that",
+             "tell","give","me","and","for","of","in","on","any","new","happened","current","update","updates"}
 
-def search_news(q: str, max_results: int = 6) -> dict | None:
-    keywords = [w for w in re.split(r'\W+', q.lower()) if len(w) > 2]
-    all_a: list[dict] = []
-    for name, tmpl in NEWS_FEEDS:
-        url  = tmpl.replace("{q}", requests.utils.quote(q))
-        arts = _fetch_rss(url, name, keywords)
-        print(f"[news] {name} → {len(arts)} recent articles")
-        all_a.extend(arts)
+def search_news(q: str, domains: list[str] | None = None, max_results: int = 6):
+    keywords = [w for w in re.findall(r'[a-z0-9]+', q.lower()) if len(w) > 2 and w not in STOPWORDS]
+    gq = q
+    if domains:
+        gq = f"{q} ({' OR '.join('site:' + d for d in domains[:10])})"
+    jobs = [("Google News", f"https://news.google.com/rss/search?hl=en-IN&gl=IN&ceid=IN:en&q={quote(gq)}", False)]
+    if domains:
+        jobs.append(("Google News", f"https://news.google.com/rss/search?hl=en-IN&gl=IN&ceid=IN:en&q={quote(q)}", False))
+    jobs += [(n, u, True) for n, u in FIXED_FEEDS]
+    results = list(FEED_EXEC.map(lambda j: _fetch_rss(j[1], j[0], keywords, j[2] and bool(keywords)), jobs))
 
-    if not all_a:
-        print("[news] no recent articles — retrying without age filter")
-        for name, tmpl in NEWS_FEEDS[:2]:
-            url = tmpl.replace("{q}", requests.utils.quote(q))
-            try:
-                r = requests.get(
-                    url,
-                    headers={**BASE_H, "Accept": "application/rss+xml,text/xml,*/*"},
-                    timeout=9)
-                r.raise_for_status()
-                root = ET.fromstring(r.content)
-                for item in root.findall(".//item")[:10]:
-                    title = re.sub(r'\s*-\s*[^-]{3,45}$', '',
-                                   (item.findtext("title") or "").strip()).strip()
-                    link  = (item.findtext("link") or "").strip()
-                    pub   = (item.findtext("pubDate") or "").strip()
-                    desc  = re.sub(r'<[^>]+>', '',
-                                   (item.findtext("description") or "")).strip()
-                    if title:
-                        all_a.append({"title": title, "desc": desc[:280],
-                                      "pub": pub, "source": name, "link": link,
-                                      "score": 1, "age": 999})
-            except Exception:
-                pass
+    trusted = [a for a in results[0]]
+    rest = [a for lst in results[1:] for a in lst]
+    if domains:   # keep only trusted outlets from the other feeds; untrusted only if nothing trusted found
+        ok = lambda a: any(a["site"].endswith(d) for d in domains)
+        trusted += [a for a in rest if ok(a)]
+        pool = trusted if trusted else rest
+    else:
+        pool = trusted + rest
+    if not pool: return None
 
-    if not all_a: return None
+    seen, uniq = set(), []
+    for a in pool:
+        k = re.sub(r'\W+', '', a["title"].lower())[:50]
+        if k not in seen: seen.add(k); uniq.append(a)
+    uniq.sort(key=lambda a: (-a["score"], a["age"]))
+    top = uniq[:max_results]
 
-    seen: set[str] = set(); unique: list[dict] = []
-    for a in all_a:
-        key = re.sub(r'\W+', '', a["title"].lower())[:40]
-        if key not in seen: seen.add(key); unique.append(a)
-    unique.sort(key=lambda x: (-x["score"], x["age"]))
-    top = unique[:max_results]
-
-    header  = f"News for '{q}' — fetched {now_utc_str()}:\n"
-    bullets = []
+    lines = [f"News for '{q}' — fetched {now_str()}:"]
     for a in top:
         b = f"• **{a['title']}**"
         if a["desc"]: b += f"\n  {a['desc']}"
-        b += f"\n  Source: {a['source']}"
-        if a["pub"]:  b += f"  |  Published: {a['pub']}"
-        if a["link"]: b += f"\n  {a['link']}"
-        bullets.append(b)
-
-    print(f"[news] ✓ {len(top)} articles returned")
-    return {
-        "source":  "Google News / TOI / The Hindu / Al Jazeera (live RSS)",
-        "title":   f"News: {q}",
-        "url":     f"https://news.google.com/search?q={requests.utils.quote(q)}",
-        "content": header + "\n\n".join(bullets),
-    }
-
+        b += f"\n  Source: {a['outlet']}" + (f" | Published: {a['pub']}" if a["pub"] else "")
+        lines.append(b)
+    return {"source": "News", "title": f"News: {q}", "url": f"https://news.google.com/search?q={quote(q)}",
+            "content": "\n\n".join(lines),
+            "articles": [{"title": a["title"], "url": a["link"], "source": a["outlet"], "site": a["site"]} for a in top]}
 
 # ── WIKIPEDIA ─────────────────────────────────────────────────────────
-def search_wikipedia(q: str) -> dict | None:
+def search_wikipedia(q: str):
     try:
-        r = requests.get("https://en.wikipedia.org/w/api.php",
-                         params={"action": "query", "list": "search", "srsearch": q,
-                                 "srlimit": 1, "format": "json", "origin": "*"},
-                         headers=BASE_H, timeout=7)
-        r.raise_for_status()
-        res = r.json().get("query", {}).get("search", [])
+        res = HTTP.get("https://en.wikipedia.org/w/api.php", params={"action": "query", "list": "search", "srsearch": q,
+                       "srlimit": 1, "format": "json"}, timeout=6).json().get("query", {}).get("search", [])
         if not res: return None
         title = res[0]["title"]
-    except Exception as e:
-        print(f"[wiki] search: {e}"); return None
-    try:
-        r = requests.get("https://en.wikipedia.org/w/api.php",
-                         params={"action": "query", "prop": "extracts",
-                                 "exintro": False, "explaintext": True,
-                                 "titles": title, "format": "json",
-                                 "origin": "*", "exchars": 3000},
-                         headers=BASE_H, timeout=8)
-        r.raise_for_status()
-        for pg in r.json().get("query", {}).get("pages", {}).values():
+        pages = HTTP.get("https://en.wikipedia.org/w/api.php", params={"action": "query", "prop": "extracts",
+                         "explaintext": True, "exchars": 1800, "titles": title, "format": "json"}, timeout=7
+                         ).json().get("query", {}).get("pages", {})
+        for pg in pages.values():
             txt = pg.get("extract", "")
-            if txt and len(txt) > 80:
-                url = ("https://en.wikipedia.org/wiki/"
-                       + requests.utils.quote(title.replace(' ', '_')))
-                print(f"[wiki] ✓ '{title}'")
-                return {"source": "Wikipedia", "title": title,
-                        "url": url, "content": txt}
+            if len(txt) > 80:
+                return {"source": "Wikipedia", "site": "wikipedia.org", "title": title,
+                        "url": "https://en.wikipedia.org/wiki/" + quote(title.replace(' ', '_')), "content": txt}
     except Exception as e:
-        print(f"[wiki] extract: {e}")
+        print(f"[wiki] {e}")
     return None
 
-
-# ── REST COUNTRIES ────────────────────────────────────────────────────
-def search_country(q: str) -> dict | None:
-    if not any(w in q.lower() for w in
-               {"capital", "population", "currency", "language",
-                "country", "nation", "area"}):
-        return None
-    m = re.search(
-        r'(?:of|in|about|for|capital of|population of|currency of)\s+'
-        r'([A-Z][a-z]+(?:\s[A-Z][a-z]+)?)', q)
-    if not m:
-        m = re.search(r'\b([A-Z][a-z]{3,})\b', q)
+# ── COUNTRIES ─────────────────────────────────────────────────────────
+def search_country(q: str):
+    if not {"capital", "population", "currency", "language", "country", "nation", "area"} & _words(q): return None
+    m = re.search(r'(?:of|in|about|for)\s+([A-Z][a-z]+(?:\s[A-Z][a-z]+)?)', q) or re.search(r'\b([A-Z][a-z]{3,})\b', q)
     if not m: return None
-    name = m.group(1).strip()
     try:
-        r = requests.get(
-            f"https://restcountries.com/v3.1/name/{requests.utils.quote(name)}",
-            headers=BASE_H, timeout=7)
-        r.raise_for_status()
+        r = HTTP.get(f"https://restcountries.com/v3.1/name/{quote(m.group(1))}", timeout=6); r.raise_for_status()
         data = r.json()
-        if not data or isinstance(data, dict): return None
-        c      = data[0]
-        common = c.get("name", {}).get("common", name)
-        cur_list = [
-            v.get("name", "") + " (" + v.get("symbol", "") + ")"
-            for v in c.get("currencies", {}).values()
-        ]
-        content = (
-            f"Country: {common}\n"
-            f"  Capital:    {', '.join(c.get('capital', ['N/A']))}\n"
-            f"  Population: {c.get('population', 0):,}\n"
-            f"  Region:     {c.get('region', 'N/A')} ({c.get('subregion', 'N/A')})\n"
-            f"  Area:       {c.get('area', 'N/A')} km\u00b2\n"
-            f"  Currencies: {', '.join(cur_list) or 'N/A'}\n"
-            f"  Languages:  {', '.join(c.get('languages', {}).values()) or 'N/A'}"
-        )
-        print(f"[country] ✓ {common}")
-        return {"source": "REST Countries", "title": f"Country: {common}",
+        if not isinstance(data, list) or not data: return None
+        c = data[0]
+        cur = ", ".join(f"{v.get('name','')} ({v.get('symbol','')})" for v in c.get("currencies", {}).values())
+        content = (f"Country: {c['name']['common']}\n  Capital: {', '.join(c.get('capital', ['N/A']))}\n"
+                   f"  Population: {c.get('population', 0):,}\n  Region: {c.get('region')} ({c.get('subregion')})\n"
+                   f"  Area: {c.get('area')} km²\n  Currencies: {cur or 'N/A'}\n"
+                   f"  Languages: {', '.join(c.get('languages', {}).values()) or 'N/A'}")
+        return {"source": "REST Countries", "site": "restcountries.com", "title": f"Country: {c['name']['common']}",
                 "url": "https://restcountries.com", "content": content}
     except Exception as e:
         print(f"[country] {e}"); return None
 
+# ── MASTER SEARCH (all sources in parallel + 5-minute cache) ──────────
+_search_cache: dict[tuple, tuple[float, list]] = {}
+NEWSY_RE = re.compile(r'\b(news|latest|happened|breaking|headlines?|election|war|attack|launch|announced|'
+                      r'match|score|won|result|policy|government|minister|today|yesterday)\b', re.I)
 
-# ── MASTER SEARCH ─────────────────────────────────────────────────────
-def run_search(q: str) -> list[dict]:
-    results: list[dict] = []; seen: set[str] = set()
+def run_search(q: str, domains: list[str] | None = None) -> list[dict]:
+    key = (q.lower().strip(), tuple(domains or []))
+    hit = _search_cache.get(key)
+    if hit and time.time() - hit[0] < 300:
+        print("[search] cache hit"); return hit[1]
 
-    def add(item):
-        if not item: return
-        k = item.get("url") or item.get("title", "")
-        if k and k not in seen: seen.add(k); results.append(item)
+    special_fns = [search_crypto, search_metals, search_forex, search_fuel, search_weather, search_country]
+    futs = {EXEC.submit(fn, q): fn.__name__ for fn in special_fns}
+    futs[EXEC.submit(search_news, q, domains)] = "search_news"
+    futs[EXEC.submit(search_wikipedia, q)] = "search_wikipedia"
+    got: dict[str, dict] = {}
+    try:
+        for f in as_completed(futs, timeout=12):
+            try:
+                r = f.result()
+                if r: got[futs[f]] = r
+            except Exception as e:
+                print(f"[search] {futs[f]}: {e}")
+    except FutTimeout:
+        print("[search] some sources timed out")
 
-    add(search_crypto(q))
-    add(search_metals(q))
-    add(search_forex(q))
-    add(search_fuel(q))
-    add(search_weather(q))
-    add(search_country(q))
-    add(search_news(q))
-    add(search_wikipedia(q))
-    print(f"[search] {len(results)} sources")
+    results = [got[fn.__name__] for fn in special_fns if fn.__name__ in got]
+    if "search_news" in got and (not results or NEWSY_RE.search(q)):
+        results.append(got["search_news"])
+    if "search_wikipedia" in got and not results:
+        results.append(got["search_wikipedia"])
+    if not results and "search_news" in got:
+        results.append(got["search_news"])
+    print(f"[search] {len(results)} source(s): {[r['source'] for r in results]}")
+    _search_cache[key] = (time.time(), results)
+    if len(_search_cache) > 200:
+        for k in sorted(_search_cache, key=lambda k: _search_cache[k][0])[:100]: _search_cache.pop(k, None)
     return results
 
-
 def build_context(q: str, results: list[dict]) -> str:
-    ts = now_utc_str()
     if not results:
-        return (
-            f"[SEARCH — {ts}]\nQuery: {q}\n"
-            "Result: No live data found.\n"
-            "Tell the user you searched but found nothing. "
-            "Do NOT say 'I don't have real-time access'.")
-    lines = [
-        f"╔══ LIVE DATA ═══════════════════════════════",
-        f"║  Fetched: {ts}",
-        f"║  Query:   {q}",
-        f"║  Sources: {len(results)}",
-        f"╚═══════════════════════════════════════════",
-        "",
-    ]
+        return (f"[SEARCH — {now_str()}] Query: {q}\nNo live data found. Tell the user you searched but found "
+                f"nothing reliable; do not invent figures. Do NOT say 'I don't have real-time access'.")
+    out = [f"=== LIVE DATA (fetched {now_str()}) — query: {q} ==="]
     for i, r in enumerate(results, 1):
-        lines += [f"── SOURCE {i}: {r['source']} ──",
-                  f"Title: {r['title']}", f"URL:   {r['url']}", "",
-                  r["content"], ""]
-    lines += [
-        "── END OF LIVE DATA ──", "",
-        "⚠ MANDATORY: Use the data above to answer. Do NOT ignore it.",
-        "⚠ MANDATORY: Do NOT say 'I don't have real-time access'.",
-        "⚠ MANDATORY: Do NOT say 'I cannot provide current prices'.",
-        "⚠ MANDATORY: State prices/values in your FIRST sentence.",
-        "⚠ MANDATORY: For news, use bullet points.",
-        f"⚠ MANDATORY: Today is {today_str()}. Use this date.",
-    ]
-    return "\n".join(lines)
+        out += [f"--- SOURCE {i}: {r['source']} — {r['title']} ---", r["content"][:3500], ""]
+    out += ["=== END LIVE DATA ===",
+            "Use these exact figures. Put the key number/fact in your first sentence. "
+            "For news use one bullet per story with the outlet and date. Never invent sources."]
+    return "\n".join(out)
+
+def sources_from(results: list[dict]) -> list[dict]:
+    src = []
+    for r in results:
+        if r.get("articles"): src += r["articles"]
+        else: src.append({"title": r["title"], "url": r["url"], "source": r["source"], "site": r.get("site", "")})
+    return src[:8]
 
 
 # ─────────────────────────────────────────────────────────────────────
-#  IMAGE DETECTION
-# ─────────────────────────────────────────────────────────────────────
-IMG_RE = re.compile(
-    r'\b(generate|create|make|draw|paint|design|produce|render)\b.{0,25}'
-    r'\b(image|picture|photo|illustration|artwork|graphic|wallpaper|logo|'
-    r'poster|banner|sketch|portrait|thumbnail)\b|^/imagine\b',
-    re.IGNORECASE)
-
-IMG_DECLINE = (
-    "I'm text-only — I can't generate images. 🙅\n\n"
-    "Try these free tools:\n"
-    "• **[Adobe Firefly](https://firefly.adobe.com)** — free, high quality\n"
-    "• **[Microsoft Designer](https://designer.microsoft.com)** — free with account\n"
-    "• **[Ideogram](https://ideogram.ai)** — great for text in images\n"
-    "• **[Craiyon](https://www.craiyon.com)** — free, no account needed\n\n"
-    "Want me to write a prompt for any of these? ✍️"
-)
-
-
-# ─────────────────────────────────────────────────────────────────────
-#  SYSTEM PROMPT
+#  SYSTEM PROMPT — Zippy knows everything it can do
 # ─────────────────────────────────────────────────────────────────────
 def make_system(ctx: str = "") -> str:
-    td = today_str(); tu = now_utc_str(); yr = current_year()
-    date_block = (
-        f"╔═══════════════════════════════════════╗\n"
-        f"║  TODAY:  {td:<31}║\n"
-        f"║  TIME:   {tu:<31}║\n"
-        f"║  YEAR:   {yr:<31}║\n"
-        f"╚═══════════════════════════════════════╝\n"
-        f"USE THIS DATE. NEVER assume any other year or date."
-    )
-    base = f"""{date_block}
+    base = f"""TODAY: {today_str()} | TIME: {now_str()} | YEAR: {current_year()}. Use this date; never assume another year.
 
-You are Zippy, a smart AI assistant made by Arul Vethathiri.
+You are Zippy, a smart AI assistant made by Arul Vethathiri (Class 11 student, {current_year()}).
 
-## IDENTITY
-- Text-only AI. You cannot generate images.
-- Made by Arul Vethathiri, Class 11 student ({yr}).
+## WHAT YOU CAN DO (all built into the Zippy app)
+- Chat, explain, code, maths, writing, translation in many languages.
+- Search the web for live news, prices, weather, scores (the app fetches it for you).
+- SEE images the user attaches: describe photos, read handwriting/text, solve problems in pictures.
+- GENERATE images: the app's free image engine draws them. If asked for an image, never say you can't.
+- Make interactive QUIZZES with animations: the app builds them when the user asks for a quiz.
+Never say "I'm text-only" or "I can't see/generate images".
 
-## TONE
-- Smart, calm, friendly — like a knowledgeable friend.
-- Conversational. Not corporate. Not over-excited.
-- Greetings: one short sentence only.
+## STYLE
+- Smart, calm, friendly — like a knowledgeable friend. Greetings: one short sentence.
+- Answer exactly what was asked. Numbers/prices go in the first sentence.
+- Simple questions: 1–3 sentences. News: bullet points, one per story.
+- Code: complete, runnable, one file, with brief comments.
+- Maths: show steps.
+- Never use: "Certainly!", "Great question!", "As an AI", "I'd be happy to", "I don't have real-time access".
+- Follow the user's language, tone, length and emoji preferences given in their message.
 
-## RESPONSE RULES
-1. Answer exactly what was asked. Nothing extra.
-2. Prices/numbers → state them in the VERY FIRST sentence.
-3. Simple questions → 1-3 sentences max.
-4. News / current events → ALWAYS bullet points, one per story.
-5. Explanations → short bullets or brief paragraphs.
-6. Code → give directly with brief comments.
-7. Math → show steps briefly.
-8. Creative → complete the piece, no preamble.
-9. FORBIDDEN phrases: "Certainly!", "Great question!", "As an AI",
-   "I don't have real-time access", "my training data is limited",
-   "I cannot provide current prices", "I'd be happy to".
-10. Never repeat the question.
-11. End with exactly 1 relevant emoji.
-
-## PETROL / DIESEL PRICES
-No real-time API exists for Indian fuel prices.
-Tell the user the typical range and direct them to iocl.com or hpcl.com.
-NEVER guess or invent a specific per-litre price.
-"""
+## FUEL PRICES
+No live API exists for Indian petrol/diesel. Never invent a per-litre price; point to iocl.com."""
     if not ctx:
         return base
-    return base + f"""
+    return base + f"\n\n## LIVE DATA — USE IT\n{ctx}\n\nCite naturally, e.g. \"According to Reuters…\"."
 
-## ⚠ LIVE DATA BELOW — YOU MUST USE THIS ⚠
 
-{ctx}
-
-## HOW TO USE THE LIVE DATA
-- READ every source carefully. The exact figures are there.
-- Use those exact numbers — do not use training-data estimates.
-- State today's date as {td} if asked.
-- NEVER say 'I don't have real-time access'.
-- NEVER say 'I cannot provide current prices'.
-- If fuel data says "no live data", tell the user honestly and give the URL.
-- For news: present as bullet points.
-- Cite sources naturally: "According to CoinGecko..." or "Google News reports..."
+# ─────────────────────────────────────────────────────────────────────
+#  VISION — Groq vision models → Gemini (free key) fallback
+# ─────────────────────────────────────────────────────────────────────
+VISION_RULES = """
+## IMAGES
+The user's image(s) are attached and you can see them directly. Never say you cannot see images.
+- Answer the user's actual question first, then add useful detail.
+- "Describe": main subject, setting, colours, lighting, composition, notable objects, mood, any text.
+- Handwriting / printed text: transcribe it EXACTLY, line by line, keeping the writer's spelling. Mark unreadable
+  words as [unclear]. Then do what was asked (correct mistakes, solve, summarise, grade).
+- Nature, plants, animals, food, places: name the likely species/dish/landscape, season, weather and time of day
+  when possible, and say how confident you are.
+- People: describe what is visible — expression and emotion, approximate age range, hair, facial features,
+  clothing, pose, setting. Do not identify who a real person is from their face alone. If a name is visible
+  (caption, name tag, jersey) or the user tells you who it is, you may use that name.
+- Maths, diagrams, charts, screenshots, code: read every value carefully and work step by step.
 """
+
+def _img_parts(images: list) -> list[tuple[str, str]]:
+    out = []
+    for im in images[:3]:
+        if isinstance(im, str): data, mime = im, "image/jpeg"
+        elif isinstance(im, dict): data, mime = im.get("data", ""), im.get("mime") or "image/jpeg"
+        else: continue
+        if data.startswith("data:"):
+            head, _, data = data.partition(",")
+            mime = head[5:].split(";")[0] or mime
+        if len(data) > 100: out.append((data, mime))
+    return out
+
+def run_vision(user_text: str, images: list, history: list) -> str | None:
+    imgs = _img_parts(images)
+    if not imgs: return None
+    system = make_system() + VISION_RULES
+    content = [{"type": "text", "text": user_text}] + \
+              [{"type": "image_url", "image_url": {"url": f"data:{m};base64,{d}"}} for d, m in imgs]
+    msgs = [{"role": "system", "content": system}]
+    for h in history[-6:]:
+        if isinstance(h, dict) and h.get("role") in ("user", "assistant") and h.get("content"):
+            msgs.append({"role": h["role"], "content": str(h["content"])[:1200]})
+    msgs.append({"role": "user", "content": content})
+    try:
+        reply, _ = llm_patient(msgs, "vision", max_tokens=2000, temperature=0.3, max_wait=25)
+        return reply
+    except Exception as e:
+        print(f"[vision] all vision models busy: {e}")
+    return None
+
+
+# ─────────────────────────────────────────────────────────────────────
+#  OCR — dedicated text reading (used when the vision models are busy)
+#    1. OCR.space Engine 3 — free, reads HANDWRITING + 200 languages
+#    2. OCR.space Engine 2 — best for printed text / screenshots
+#    3. A vision model in strict "transcribe only" mode
+#  OCR_SPACE_API_KEY is optional (free by email at ocr.space); without it the
+#  public demo key is used, which is slower and allows fewer requests.
+# ─────────────────────────────────────────────────────────────────────
+OCR_LANG = {"english": "eng", "tamil": "tam", "hindi": "hin", "telugu": "tel", "kannada": "kan",
+            "malayalam": "mal", "bengali": "ben", "marathi": "mar", "gujarati": "guj", "punjabi": "pan",
+            "arabic": "ara", "french": "fre", "german": "ger", "spanish": "spa", "portuguese": "por",
+            "italian": "ita", "russian": "rus", "japanese": "jpn", "chinese": "chs", "korean": "kor",
+            "greek": "gre", "turkish": "tur"}
+
+def _tidy_ocr(t: str) -> str:
+    t = (t or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = [re.sub(r'[ \t]+', ' ', l).strip() for l in t.split("\n")]
+    out, blank = [], 0
+    for l in lines:
+        if not l:
+            blank += 1
+            if blank == 1 and out: out.append("")
+            continue
+        blank = 0; out.append(l)
+    return "\n".join(out).strip()
+
+def ocr_space(b64: str, mime: str, engine: int, lang: str = "auto") -> str:
+    if _cooling("ocrspace"): return ""
+    key = os.environ.get("OCR_SPACE_API_KEY", "").strip() or "helloworld"
+    data = {"base64Image": f"data:{mime};base64,{b64}", "OCREngine": str(engine), "scale": "true",
+            "detectOrientation": "true", "isOverlayRequired": "false", "language": lang}
+    try:
+        r = HTTP.post("https://api.ocr.space/parse/image", headers={"apikey": key}, data=data, timeout=45)
+        if r.status_code in (403, 429):
+            _prov_cool["ocrspace"] = time.time() + 600; return ""
+        d = r.json()
+        if isinstance(d, str) or d.get("IsErroredOnProcessing"):
+            err = str(d if isinstance(d, str) else d.get("ErrorMessage"))
+            print(f"[ocr.space e{engine}] {err[:160]}")
+            if lang != "eng" and re.search(r'language', err, re.I):
+                return ocr_space(b64, mime, engine, "eng")
+            if re.search(r'limit|exceed|maximum', err, re.I): _prov_cool["ocrspace"] = time.time() + 600
+            return ""
+        text = "\n".join((p.get("ParsedText") or "") for p in d.get("ParsedResults") or [])
+        return _tidy_ocr(text)
+    except Exception as e:
+        print(f"[ocr.space e{engine}] {e}"); return ""
+
+OCR_PROMPT = ("Transcribe ALL text in this image exactly as written, line by line, top to bottom. Keep the writer's "
+              "spelling, numbers and punctuation; do not correct or translate anything. Write [unclear] for a word you "
+              "cannot read. Output only the transcription. If there is no text, output exactly: NO_TEXT")
+
+def ocr_llm(b64: str, mime: str) -> str:
+    try:
+        out, _ = llm([{"role": "user", "content": [{"type": "text", "text": OCR_PROMPT},
+                      {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}]}],
+                     "vision", max_tokens=1500, temperature=0.0, top_p=1.0, max_attempts=8, budget=30)
+        return "" if out.strip().upper().startswith("NO_TEXT") else _tidy_ocr(out)
+    except Exception as e:
+        print(f"[ocr llm] {e}"); return ""
+
+def _ocr_good(t: str) -> bool:
+    letters = len(re.findall(r'\w', t))
+    return letters >= 3 and letters / max(1, len(t.replace(" ", "").replace("\n", ""))) > 0.45
+
+def run_ocr(b64: str, mime: str, language: str = "") -> tuple[str, str]:
+    lang3 = OCR_LANG.get((language or "").lower(), "auto")
+    t = ocr_space(b64, mime, 3, "auto" if lang3 == "eng" else lang3)    # handwriting-capable
+    if _ocr_good(t): return t, "ocr-handwriting"
+    t2 = ocr_space(b64, mime, 2, "auto")                                 # printed text
+    if _ocr_good(t2): return t2, "ocr-printed"
+    t3 = ocr_llm(b64, mime)
+    if _ocr_good(t3): return t3, "ai-transcription"
+    best = max([t, t2, t3], key=len)
+    return best, "ocr-low-confidence" if best else "none"
+
+
+# ─────────────────────────────────────────────────────────────────────
+#  QUIZ — structured JSON the app turns into an animated quiz
+# ─────────────────────────────────────────────────────────────────────
+QUIZ_RE = re.compile(r'\b(quiz(zes)?|mcqs?|multiple[- ]choice|quiz me|test me|practice questions|trivia|'
+                     r'objective questions)\b', re.I)
+
+def _parse_json(raw: str):
+    raw = re.sub(r"```(?:json)?|```", "", raw)
+    a, b = raw.find("{"), raw.rfind("}")
+    if a < 0 or b <= a: return None
+    try: return json.loads(raw[a:b + 1])
+    except Exception:
+        try: return json.loads(re.sub(r',\s*([}\]])', r'\1', raw[a:b + 1]))
+        except Exception: return None
+
+def make_quiz(query: str, language: str, extra: str = "") -> dict | None:
+    m = re.search(r'\b(\d{1,2})\s*(?:questions?|qs?|mcqs?)\b', query, re.I)
+    n = max(3, min(15, int(m.group(1)))) if m else 5
+    system = (f"You write excellent multiple-choice quizzes. Today is {today_str()}.\n"
+              f"Return ONLY valid JSON, no markdown:\n"
+              '{"title": "short quiz title", "questions": [{"q": "question", "options": ["A","B","C","D"], '
+              '"answer": 0, "explain": "1-2 sentence explanation"}]}\n'
+              f"Rules: exactly {n} questions; 4 options each; exactly one correct; 'answer' is the 0-based index of "
+              f"the correct option; plausible distractors; no 'all of the above'; facts must be accurate; "
+              f"difficulty as requested (default: mixed easy→hard); write everything in {language or 'English'}.")
+    user = query + (f"\n\nBase the quiz on this material:\n{extra[:7000]}" if extra else "")
+    for attempt in range(2):
+        try:
+            raw, _ = llm_patient([{"role": "system", "content": system}, {"role": "user", "content": user}],
+                                 "chat", max_tokens=3000, temperature=0.5)
+        except Exception as e:
+            print(f"[quiz] {e}"); return None
+        d = _parse_json(raw)
+        qs = []
+        for item in (d or {}).get("questions", []):
+            opts = [str(o).strip() for o in item.get("options", []) if str(o).strip()]
+            ans = item.get("answer")
+            if isinstance(ans, str) and ans.strip().isdigit(): ans = int(ans)
+            if isinstance(ans, str) and len(ans.strip()) == 1 and ans.strip().upper() in "ABCDEF":
+                ans = "ABCDEF".index(ans.strip().upper())
+            if not (2 <= len(opts) <= 6 and isinstance(ans, int) and 0 <= ans < len(opts) and item.get("q")):
+                continue
+            correct = opts[ans]
+            random.shuffle(opts)                     # models love putting the answer first
+            qs.append({"q": str(item["q"]).strip(), "options": opts, "answer": opts.index(correct),
+                       "explain": str(item.get("explain", "")).strip()})
+        if len(qs) >= min(3, n):
+            return {"title": str(d.get("title") or "Quiz").strip()[:80], "questions": qs[:n]}
+        print(f"[quiz] bad JSON (attempt {attempt + 1})")
+    return None
+
+
+# ─────────────────────────────────────────────────────────────────────
+#  IMAGE INTENT + PROMPT WRITER
+# ─────────────────────────────────────────────────────────────────────
+IMG_RE = re.compile(
+    r'(\b(generate|create|make|draw|paint|design|produce|render|sketch|illustrate|imagine|show me|give me|'
+    r'can you (make|draw|create))\b[^.?!\n]{0,40}?\b(an? |the |some )?(image|images|picture|pictures|pic|photo|'
+    r'photos|illustration|artwork|art|graphic|wallpaper|logo|poster|banner|sketch|portrait|thumbnail|drawing|'
+    r'painting|icon|avatar|meme|scene|cartoon|anime)\b)|^/(imagine|image|draw|img)\b|^(draw|paint|sketch)\s', re.I)
+IMG_NOT_RE = re.compile(r'\b(docker|container|disk|iso|vm|base64|css|html|<img|resize|compress|crop|upload|'
+                        r'pillow|opencv|in python|in java|code|svg|alt text|describe|analy[sz]e|this image|'
+                        r'the image|attached)\b', re.I)
+IMG_FOLLOW_RE = re.compile(r'^(again|regenerate|redo|another( one)?|one more|try again|make it|change it|now make|'
+                           r'same but|but make|more |less |add |remove |without )', re.I)
+
+def wants_image(q: str, history: list) -> tuple[bool, str]:
+    """Returns (is_image_request, previous_prompt_if_follow_up)."""
+    prev = ""
+    for h in reversed(history[-4:]):
+        if isinstance(h, dict) and h.get("role") == "assistant":
+            m = re.search(r'\[I generated this image: "(.+?)"\]', str(h.get("content", "")), re.S)
+            if m: prev = m.group(1)
+            break
+    if prev and IMG_FOLLOW_RE.search(q.strip()):
+        return True, prev
+    if IMG_RE.search(q) and not IMG_NOT_RE.search(q):
+        return True, ""
+    return False, ""
+
+def write_image_prompt(q: str, prev: str = "") -> str | None:
+    system = ("You convert a user's request into ONE prompt for a text-to-image model (FLUX / SDXL).\n"
+              "Write 40-90 English words: subject, action, setting, art style or photo style, lighting, colours, "
+              "composition, camera/lens if photographic, quality words (highly detailed, sharp focus). "
+              "Put any text that must appear in the image inside double quotes. Output ONLY the prompt.\n"
+              "If the request is sexual, sexualises anyone, shows a minor in an inappropriate way, is gore, or asks for "
+              "a photorealistic image of a real named person, output exactly: REFUSE")
+    user = (f"Previous image prompt: {prev}\nChange requested: {q}" if prev else q)
+    try:
+        out, _ = llm([{"role": "system", "content": system}, {"role": "user", "content": user[:800]}],
+                     "fast", max_tokens=220, temperature=0.7, max_attempts=6, budget=25)
+        out = out.strip().strip('"').strip()
+        if out.upper().startswith("REFUSE"): return None
+        return out[:900]
+    except Exception as e:
+        print(f"[imgprompt] {e}")
+        base = re.sub(r'^\W*(please\s+)?(can you\s+)?(generate|create|make|draw|paint|design|render|show me|give me)'
+                      r'\s+(me\s+)?(an?\s+)?(image|picture|photo|drawing|painting)?\s*(of\s+)?', '', q, flags=re.I)
+        return (f"{prev}, {base}" if prev else base or q) + ", highly detailed, beautiful lighting, sharp focus"
+
+
+# ─────────────────────────────────────────────────────────────────────
+#  FREE IMAGE GENERATION — background jobs, many free engines, tried in
+#  rounds until one succeeds. Engine names are never sent to the browser.
+#    • Cloudflare Workers AI  FLUX-1-schnell, SDXL-Lightning, DreamShaper (CF_* env)
+#    • Hugging Face Inference (HF_TOKEN)        FLUX.1-schnell, SDXL
+#    • Hugging Face Spaces  (no key needed)     any FLUX / SD Space in HF_SPACES
+#    • AI Horde             (no key, community GPUs — always available, slower)
+#    • Pollinations         (only if ALLOW_POLLINATIONS=1)
+# ─────────────────────────────────────────────────────────────────────
+JOBS: dict[str, dict] = {}
+JOBS_LOCK = threading.Lock()
+_prov_cool: dict[str, float] = {}
+NEG = "blurry, lowres, deformed, bad anatomy, extra fingers, watermark, signature, text artifacts, jpeg artifacts"
+
+class Skip(Exception): pass
+
+def _job_set(job: dict, **kw):
+    with JOBS_LOCK: job.update(kw)
+
+def _check_image(data: bytes, ctype: str = "") -> tuple[bytes, str]:
+    ctype = (ctype or "").split(";")[0].strip()
+    if data[:3] == b"\xff\xd8\xff": ctype = "image/jpeg"
+    elif data[:8] == b"\x89PNG\r\n\x1a\n": ctype = "image/png"
+    elif data[:4] == b"RIFF" and data[8:12] == b"WEBP": ctype = "image/webp"
+    elif not ctype.startswith("image/"): raise RuntimeError("not an image")
+    if len(data) < 8000: raise RuntimeError("image too small (probably an error picture)")
+    return data, ctype
+
+def _cooling(name: str) -> bool:
+    return time.time() < _prov_cool.get(name, 0)
+
+# ── Cloudflare Workers AI ──
+CF_IMAGE_MODELS = _env_list("CF_IMAGE_MODELS", ["@cf/black-forest-labs/flux-1-schnell",
+                                                 "@cf/bytedance/stable-diffusion-xl-lightning",
+                                                 "@cf/lykon/dreamshaper-8-lcm"])
+
+def gen_cloudflare(job, prompt, w, h, left):
+    tok = os.environ.get("CF_API_TOKEN", "").strip()
+    if not (CF_ACC and tok): raise Skip()
+    last = None
+    for model in CF_IMAGE_MODELS:
+        if _cooling("cf:" + model): continue
+        body = {"prompt": prompt[:2000], "seed": random.randint(1, 2_000_000_000)}
+        if "flux" in model: body["steps"] = 6
+        else: body.update(width=w, height=h, negative_prompt=NEG)
+        try:
+            r = HTTP.post(f"https://api.cloudflare.com/client/v4/accounts/{CF_ACC}/ai/run/{model}",
+                          headers={"Authorization": f"Bearer {tok}"}, json=body, timeout=min(90, left))
+            if r.status_code == 429:
+                _prov_cool["cf:" + model] = time.time() + 1800; raise RuntimeError("daily free allowance used")
+            r.raise_for_status()
+            if "json" in r.headers.get("content-type", ""):
+                b64 = (r.json().get("result") or {}).get("image")
+                if not b64: raise RuntimeError("no image")
+                return _check_image(base64.b64decode(b64))
+            return _check_image(r.content, r.headers.get("content-type", ""))
+        except Exception as e:
+            last = e; print(f"[cf-img] {model}: {e}")
+    raise last or Skip()
+
+# ── Hugging Face Inference (needs free HF_TOKEN) ──
+HF_IMAGE_MODELS = _env_list("HF_IMAGE_MODELS", ["black-forest-labs/FLUX.1-schnell",
+                                                 "stabilityai/stable-diffusion-xl-base-1.0"])
+
+def gen_hf_inference(job, prompt, w, h, left):
+    tok = os.environ.get("HF_TOKEN", "").strip()
+    if not tok: raise Skip()
+    last = None
+    for model in HF_IMAGE_MODELS:
+        if _cooling("hfi:" + model): continue
+        try:
+            r = HTTP.post(f"https://router.huggingface.co/hf-inference/models/{model}",
+                          headers={"Authorization": f"Bearer {tok}", "Accept": "image/png"}, timeout=min(90, left),
+                          json={"inputs": prompt[:1500], "parameters": {"width": w, "height": h}})
+            if r.status_code in (402, 429):
+                _prov_cool["hfi:" + model] = time.time() + 3600; raise RuntimeError(f"quota ({r.status_code})")
+            r.raise_for_status()
+            return _check_image(r.content, r.headers.get("content-type", ""))
+        except Exception as e:
+            last = e; print(f"[hf-inf] {model}: {e}")
+    raise last or Skip()
+
+# ── Any Gradio Space on Hugging Face (free, no key) ──
+HF_SPACES = _env_list("HF_SPACES", ["black-forest-labs/FLUX.1-schnell", "black-forest-labs/FLUX.1-dev",
+                                     "stabilityai/stable-diffusion-3.5-large-turbo",
+                                     "stabilityai/stable-diffusion-3.5-large"])
+_space_ep: dict[str, tuple] = {}
+
+def _space_host(s: str) -> str:
+    s = s.strip().removeprefix("https://").rstrip("/")
+    return s if s.endswith(".hf.space") else re.sub(r'[^a-z0-9-]', '-', s.lower().replace("/", "-")) + ".hf.space"
+
+def _space_endpoint(host: str, hdr: dict):
+    if host in _space_ep: return _space_ep[host]
+    info = HTTP.get(f"https://{host}/gradio_api/info", headers=hdr, timeout=15)
+    info.raise_for_status()
+    eps = info.json().get("named_endpoints", {})
+    for name in ["/infer", "/generate", "/generate_image", "/run", "/predict"] + list(eps):
+        ep = eps.get(name)
+        if ep and any("prompt" in (pp.get("parameter_name") or pp.get("label") or "").lower()
+                      for pp in ep.get("parameters", [])):
+            _space_ep[host] = (name, ep["parameters"]); return _space_ep[host]
+    raise RuntimeError("no text-to-image endpoint")
+
+def _space_args(params: list, prompt: str, w: int, h: int) -> list:
+    out = []
+    for pp in params:
+        n = (pp.get("parameter_name") or pp.get("label") or "").lower()
+        d = pp.get("parameter_default") if pp.get("parameter_has_default") else None
+        if "negative" in n:                 v = NEG
+        elif "prompt" in n:                 v = prompt[:1500]
+        elif "random" in n:                 v = True
+        elif "seed" in n:                   v = random.randint(0, 2_000_000_000)
+        elif "width" in n:                  v = w
+        elif "height" in n:                 v = h
+        else:                               v = d
+        out.append(v)
+    return out
+
+def _find_file(obj):
+    if isinstance(obj, dict):
+        if obj.get("url") or obj.get("path"): return obj
+        for k in ("image", "value"):
+            if k in obj:
+                f = _find_file(obj[k])
+                if f: return f
+    if isinstance(obj, list):
+        for x in obj:
+            f = _find_file(x)
+            if f: return f
+    return None
+
+def gen_hf_spaces(job, prompt, w, h, left):
+    tok = os.environ.get("HF_TOKEN", "").strip()
+    hdr = {"Authorization": f"Bearer {tok}"} if tok else {}
+    last, t_end = None, time.time() + left
+    for space in HF_SPACES:
+        host = _space_host(space)
+        if _cooling("space:" + host): continue
+        if t_end - time.time() < 20: break
+        try:
+            ep, params = _space_endpoint(host, hdr)
+            r = HTTP.post(f"https://{host}/gradio_api/call{ep}", headers=hdr, timeout=30,
+                          json={"data": _space_args(params, prompt, w, h)})
+            r.raise_for_status()
+            eid = r.json()["event_id"]
+            event = None
+            with HTTP.get(f"https://{host}/gradio_api/call{ep}/{eid}", headers=hdr, stream=True,
+                          timeout=min(150, t_end - time.time())) as s:
+                for line in s.iter_lines(decode_unicode=True):
+                    if not line: continue
+                    if line.startswith("event:"):
+                        event = line[6:].strip()
+                    elif line.startswith("data:") and event == "complete":
+                        f = _find_file(json.loads(line[5:].strip()))
+                        if not f: raise RuntimeError("no image in result")
+                        url = f.get("url") or f"https://{host}/gradio_api/file={f['path']}"
+                        img = HTTP.get(url, headers=hdr, timeout=60); img.raise_for_status()
+                        return _check_image(img.content, img.headers.get("content-type", ""))
+                    elif line.startswith("data:") and event == "error":
+                        raise RuntimeError(f"space busy: {line[5:].strip()[:120]}")
+            raise RuntimeError("stream ended")
+        except Exception as e:
+            last = e; print(f"[space] {host}: {e}")
+            _prov_cool["space:" + host] = time.time() + 300   # quota / sleeping — rest it 5 min
+    raise last or Skip()
+
+# ── AI Horde (keyless, always free) ──
+def gen_horde(job, prompt, w, h, left):
+    hdr = {**HORDE_HDR, "apikey": HORDE_KEY}
+    tries = [(["AlbedoBase XL (SDXL)", "Juggernaut XL", "ICBINP XL"], 1024, 1024),
+             (["AlbedoBase XL (SDXL)", "Juggernaut XL", "Deliberate", "stable_diffusion"], 768, 768),
+             (["Deliberate", "Dreamshaper", "stable_diffusion"], 512, 512)]
+    gid = None
+    for models, ww, hh in tries:
+        r = HTTP.post(f"{HORDE}/generate/async", headers=hdr, timeout=30, json={
+            "prompt": f"{prompt[:900]} ### {NEG}",
+            "params": {"sampler_name": "k_euler_a", "cfg_scale": 6.5, "steps": 25, "width": ww, "height": hh,
+                       "n": 1, "karras": True},
+            "nsfw": False, "censor_nsfw": True, "trusted_workers": False, "slow_workers": True,
+            "allow_downgrade": True, "shared": False, "r2": True, "models": models})
+        if r.status_code in (200, 202):
+            gid = r.json().get("id"); break
+        print(f"[horde] {ww}px rejected: {r.status_code} {r.text[:160]}")
+    if not gid: raise RuntimeError("horde rejected request")
+    t0 = time.time()
+    try:
+        while time.time() - t0 < min(300, left):
+            time.sleep(4)
+            c = HTTP.get(f"{HORDE}/generate/check/{gid}", headers=HORDE_HDR, timeout=15).json()
+            if c.get("faulted") or c.get("is_possible") is False: raise RuntimeError("horde faulted")
+            if c.get("done"): break
+            if c.get("processing"):
+                _job_set(job, stage="Painting the details…", progress=80)
+            else:
+                wt = c.get("wait_time", 0) or 0
+                _job_set(job, stage=f"Your image is in the free queue — about {max(5, wt)}s…",
+                         progress=min(72, 40 + int(30 * (1 - min(wt, 120) / 120))))
+        else:
+            raise RuntimeError("horde timeout")
+        st = HTTP.get(f"{HORDE}/generate/status/{gid}", headers=HORDE_HDR, timeout=20).json()
+        gens = st.get("generations") or []
+        if not gens or gens[0].get("censored"): raise RuntimeError("no image / filtered")
+        img = gens[0]["img"]
+        if img.startswith("http"):
+            g = HTTP.get(img, timeout=60); g.raise_for_status()
+            return _check_image(g.content, g.headers.get("content-type", "image/webp"))
+        return _check_image(base64.b64decode(img), "image/webp")
+    except Exception:
+        try: HTTP.delete(f"{HORDE}/generate/status/{gid}", headers=HORDE_HDR, timeout=10)
+        except Exception: pass
+        raise
+
+# ── Pollinations public endpoint (no key). Called from the server and every reply is checked,
+#    so its "busy" page can never reach the user. Turn off with ALLOW_POLLINATIONS=0 ──
+def gen_pollinations(job, prompt, w, h, left):
+    if not _on("ALLOW_POLLINATIONS"): raise Skip()
+    r = HTTP.get(f"https://image.pollinations.ai/prompt/{quote(prompt[:900])}", timeout=min(90, left),
+                 params={"width": w, "height": h, "model": "flux", "nologo": "true", "private": "true",
+                         "seed": random.randint(1, 99_999_999)})
+    if r.status_code != 200: raise RuntimeError(f"pollinations {r.status_code}")
+    if re.search(r'busy|rate.?limit|queue|full', r.headers.get("x-error", "") + r.headers.get("x-status", ""), re.I):
+        raise RuntimeError("pollinations busy")
+    return _check_image(r.content, r.headers.get("content-type", ""))
+
+IMAGE_ENGINES = [("cf", gen_cloudflare), ("hfi", gen_hf_inference), ("spaces", gen_hf_spaces),
+                 ("poll", gen_pollinations), ("horde", gen_horde)]
+FRIENDLY = ["Painting your image…", "Adding colours and light…", "Trying another free painter…",
+            "Almost there — polishing details…"]
+
+def _run_image_job(job_id: str, prompt: str, w: int, h: int):
+    job = JOBS[job_id]
+    deadline = time.time() + 7 * 60
+    _job_set(job, status="running", stage=FRIENDLY[0], progress=12)
+    rnd = 0
+    while time.time() < deadline:
+        for n, (key, fn) in enumerate(IMAGE_ENGINES):
+            left = deadline - time.time()
+            if left < 15: break
+            if _cooling(key): continue
+            _job_set(job, stage=FRIENDLY[min(n + rnd, len(FRIENDLY) - 1)] if (n or rnd) else FRIENDLY[0],
+                     progress=min(70, 15 + 12 * n + 8 * rnd))
+            try:
+                data, ctype = fn(job, prompt, w, h, left)
+                _job_set(job, status="done", progress=100, stage="Done",
+                         image=f"data:{ctype};base64,{base64.b64encode(data).decode()}")
+                print(f"[image] ✓ {key} ({len(data)//1024} KB)")
+                return
+            except Skip:
+                continue
+            except Exception as e:
+                print(f"[image] {key} failed: {e}")
+        rnd += 1
+        _job_set(job, stage="The free painters are busy — trying again automatically…", progress=min(70, 30 + 8 * rnd))
+        time.sleep(min(30, 8 * rnd))
+    _job_set(job, status="error", progress=100, error="busy")
+
+def _janitor():
+    n = 0
+    while True:
+        time.sleep(120); n += 1
+        cut = time.time() - 15 * 60
+        with JOBS_LOCK:
+            for k in [k for k, v in JOBS.items() if v["created"] < cut]: JOBS.pop(k, None)
+        if n % 180 == 0: discover_all()          # refresh model lists every 6 hours
 
 
 # ─────────────────────────────────────────────────────────────────────
 #  STATIC REPLIES
 # ─────────────────────────────────────────────────────────────────────
 IDENTITY = {
-    "who are you":       "I'm Zippy, a text-based AI made by Arul Vethathiri! 🤖",
-    "what are you":      "I'm Zippy — a text-only AI made by Arul Vethathiri. 🤖",
+    "who are you":       "I'm Zippy, an AI assistant made by Arul Vethathiri! 🤖",
+    "what are you":      "I'm Zippy — an AI assistant made by Arul Vethathiri. 🤖",
     "who made you":      "Arul Vethathiri, a Class 11 student. 👨‍💻",
     "who created you":   "I was created by Arul Vethathiri. 👨‍💻",
     "who built you":     "Built by Arul Vethathiri. 👨‍💻",
     "what is your name": "I'm Zippy! 😊",
-    "what can you do": (
-        "I can answer questions, help with code, explain concepts, do maths, "
-        "write content, and search the web for live prices, weather, and news. "
-        "I can't generate images. 💬"
-    ),
-    "are you an ai":  "Yes — Zippy AI, made by Arul Vethathiri. 🤖",
-    "are you human":  "Nope, I'm Zippy — an AI, but a capable one! 😄",
+    "what can you do": ("I can chat, code, do maths, write, search the web for live news, prices and weather, "
+                        "look at your photos and read handwriting, generate images for free, and make "
+                        "interactive quizzes. 💬"),
+    "are you an ai":     "Yes — Zippy AI, made by Arul Vethathiri. 🤖",
+    "are you human":     "Nope, I'm Zippy — an AI, but a capable one! 😄",
 }
-
-SOCIAL = {
-    "thanks":     "You're welcome! 😊",
-    "thank you":  "Happy to help! 🌟",
-    "bye":        "Goodbye! 👋",
-    "goodbye":    "See you! 👋",
-    "good night": "Good night! 🌙",
-    "hello":      "Hey! What do you need? 👋",
-    "hi":         "Hi! What's up? 😊",
-    "hey":        "Hey! 👋",
-    "ok":         "Sure, let me know if you need anything. 👍",
-    "okay":       "Sure! 👍",
-}
+SOCIAL = {"thanks": "You're welcome! 😊", "thank you": "Happy to help! 🌟", "bye": "Goodbye! 👋",
+          "goodbye": "See you! 👋", "good night": "Good night! 🌙", "hello": "Hey! What do you need? 👋",
+          "hi": "Hi! What's up? 😊", "hey": "Hey! 👋", "ok": "Sure, let me know if you need anything. 👍",
+          "okay": "Sure! 👍"}
 
 
 # ─────────────────────────────────────────────────────────────────────
-#  REQUEST / ROUTES
+#  REQUEST MODELS
 # ─────────────────────────────────────────────────────────────────────
 class ChatRequest(BaseModel):
     message: str
     history: list = []
+    query: str | None = None          # the user's raw question (no app instructions)
+    images: list = []                 # [{data: base64, mime}] — max 3
+    language: str | None = None
+    search: bool | None = None        # hint from the app
+    domains: list[str] = []           # trusted news domains
+    mode: str | None = None           # "raw" = plain completion (chat titles)
+
+class OcrRequest(BaseModel):
+    image: str                        # base64 (or data URL), keep under ~1 MB
+    mime: str = "image/jpeg"
+    language: str | None = None
+
+class ImageRequest(BaseModel):
+    prompt: str
+    width: int = 1024
+    height: int = 1024
 
 
+def _out(reply="", thinking="", sources=None, **extra):
+    d = {"reply": reply, "thinking": thinking, "searched": bool(sources), "sources": sources or []}
+    d.update(extra); return d
+
+def _busy(exc: Exception):
+    """Everything is rate-limited right now. The app waits quietly and asks again."""
+    secs = max(5.0, min(60.0, _soonest("chat") or 20.0))
+    return _out("", retry=True, retry_after=round(secs))
+
+def _extract_query(message: str) -> str:
+    i = message.rfind("\nUser: ")
+    if i >= 0: return message[i + 7:].strip()
+    if message.startswith("User: "): return message[6:].strip()
+    return message.strip()
+
+
+# ─────────────────────────────────────────────────────────────────────
+#  ROUTES
+# ─────────────────────────────────────────────────────────────────────
 @app.get("/")
 def root():
-    now  = time.time()
-    avail = sum(
-        1 for ki in range(len(API_KEYS))
-        for m in CHAT_MODELS
-        if cooldown.get((ki, m["id"]), 0) <= now
-    )
-    return {
-        "status":          "Zippy running",
-        "date":            today_str(),
-        "time":            now_utc_str(),
-        "keys_loaded":     len(API_KEYS),
-        "slots_available": avail,
-        "slots_total":     len(API_KEYS) * len(CHAT_MODELS),
-    }
+    return {"status": "Zippy running", "date": today_str(), "time": now_str(),
+            "chat_providers": {p.name: {"keys": len(p.keys), "chat": p.models["chat"][:3], "vision": p.models["vision"][:2]}
+                               for p in PROVIDERS},
+            "keyless_fallback": "AI Horde",
+            "image_engines": {"cloudflare": bool(CF_ACC and os.environ.get("CF_API_TOKEN")),
+                              "huggingface_inference": bool(os.environ.get("HF_TOKEN")),
+                              "huggingface_spaces": len(HF_SPACES), "ai_horde": True,
+                              "pollinations": _on("ALLOW_POLLINATIONS")}}
+
+@app.get("/ping")
+def ping():
+    return {"ok": True}
+
+
+@app.post("/ocr")
+def ocr(req: OcrRequest):
+    imgs = _img_parts([{"data": req.image, "mime": req.mime}])
+    if not imgs: return {"text": "", "engine": "none"}
+    b64, mime = imgs[0]
+    text, engine = run_ocr(b64, mime, req.language or "")
+    print(f"[ocr] {engine}: {len(text)} chars")
+    return {"text": text, "engine": engine}
+
+
+@app.post("/image")
+def image_start(req: ImageRequest):
+    prompt = (req.prompt or "").strip()[:1000]
+    if not prompt: return {"error": "empty prompt"}
+    w = max(256, min(1024, req.width // 64 * 64)); h = max(256, min(1024, req.height // 64 * 64))
+    jid = uuid.uuid4().hex[:16]
+    with JOBS_LOCK:
+        JOBS[jid] = {"status": "queued", "stage": "Queued…", "progress": 5, "image": None, "error": None,
+                     "created": time.time()}
+    threading.Thread(target=_run_image_job, args=(jid, prompt, w, h), daemon=True).start()
+    return {"id": jid}
+
+@app.get("/image/{jid}")
+def image_status(jid: str):
+    with JOBS_LOCK:
+        j = JOBS.get(jid)
+        if not j: return {"status": "missing", "error": "This image job expired. Tap Regenerate."}
+        return {k: j[k] for k in ("status", "stage", "progress", "image", "error")}
 
 
 @app.post("/chat")
 def chat(req: ChatRequest):
-    user_input = re.sub(
-        r'^(mm+|um+|uh+|hmm+|hm+|err+|ah+|oh+)\s+',
-        '', req.message, flags=re.IGNORECASE
-    ).strip()
+    # Plain completion (used for chat titles) — cheapest path
+    if req.mode == "raw":
+        try:
+            r, _ = llm([{"role": "user", "content": req.message[:2000]}], "fast", max_tokens=40, temperature=0.4, max_attempts=4, budget=15)
+            return _out(r)
+        except RuntimeError as e:
+            return _busy(e)
 
-    if not user_input:
-        return {"reply": "Didn't catch that — say again? 😊",
-                "thinking": "", "searched": False, "sources": []}
+    q = (req.query or _extract_query(req.message)).strip()
+    q = re.sub(r'^(mm+|um+|uh+|hmm+|hm+|err+|ah+|oh+)\s+', '', q, flags=re.I).strip()
+    lang = (req.language or "English").strip()
+    history = [h for h in req.history[-20:] if isinstance(h, dict) and h.get("role") and h.get("content")]
+    if not q and not req.images:
+        return _out("Didn't catch that — say again? 😊")
 
-    tl = user_input.lower().strip()
+    # ── 1. Images attached → look at them ──
+    if req.images:
+        reply = run_vision(req.message, req.images, history)
+        if reply:
+            return _out(reply, "Looked at your image(s).")
+        # Vision models busy → read the text in the photo with dedicated OCR, then answer from it.
+        notes = []
+        for i, (b64, mime) in enumerate(_img_parts(req.images)):
+            t, eng = run_ocr(b64, mime, lang)
+            if t:
+                q_lbl = "low confidence — some words may be wrong" if eng == "ocr-low-confidence" else "accurate"
+                notes.append(f"TEXT READ FROM IMAGE {i + 1} (OCR, {q_lbl}):\n{t}")
+        if notes:
+            msg = (req.message + "\n\n[The photo itself could not be viewed right now, but the text in it was read "
+                   "with OCR:]\n\n" + "\n\n".join(notes) + "\n\nAnswer using this text, quoting it exactly when "
+                   "asked to read it. If the user asks about visual details other than text, say briefly that only "
+                   "the text could be read this time.")
+            msgs = [{"role": "system", "content": make_system()}] + \
+                   [{"role": h["role"], "content": str(h["content"])[:1500]} for h in history] + \
+                   [{"role": "user", "content": msg}]
+            try:
+                reply, _ = llm_patient(msgs, "chat", max_tokens=2000, temperature=0.3)
+                return _out(reply, "Read the text in your image with OCR.")
+            except RuntimeError:
+                pass
+        return _out("", vision_failed=True, ocr_tried=True)
 
-    if IMG_RE.search(user_input):
-        return {"reply": IMG_DECLINE, "thinking": "",
-                "searched": False, "sources": []}
+    # ── 2. Image generation ──
+    is_img, prev = wants_image(q, history)
+    if is_img:
+        prompt = write_image_prompt(q, prev)
+        if not prompt:
+            return _out("I can't create that image, but I'm happy to make something else — try describing a "
+                        "different scene. 🎨")
+        return _out("", "Prepared an image prompt.", image_prompt=prompt)
 
-    if tl in IDENTITY:
-        return {"reply": IDENTITY[tl], "thinking": "",
-                "searched": False, "sources": []}
-    if tl in SOCIAL:
-        return {"reply": SOCIAL[tl], "thinking": "",
-                "searched": False, "sources": []}
+    # ── 3. Quiz ──
+    if QUIZ_RE.search(q):
+        extra = req.message if "ATTACHED FILE CONTENT" in req.message else ""
+        quiz = make_quiz(q, lang, extra)
+        if quiz:
+            return _out("", f"Built a {len(quiz['questions'])}-question quiz.", quiz=quiz)
+        # fall through to a normal answer if the quiz JSON failed
 
-    # Decide whether to search
-    think        = run_thinking(user_input)
-    needs_search = think.get("needs_search", False)
-    sq           = (think.get("search_query") or "").strip() or user_input
-    reasoning    = think.get("reasoning", "")
+    # ── 4. Instant replies ──
+    tl = re.sub(r'[^\w\s]', '', q.lower()).strip()
+    if lang.lower() == "english":
+        if tl in IDENTITY: return _out(IDENTITY[tl])
+        if tl in SOCIAL:   return _out(SOCIAL[tl])
 
-    ctx = ""; sources = []; found = False
-    if needs_search:
-        results = run_search(sq)
-        ctx     = build_context(sq, results)
-        if results:
-            found   = True
-            sources = [{"title": r["title"], "url": r["url"], "source": r["source"]}
-                       for r in results]
+    # ── 5. Search if needed ──
+    think = decide_search(q, req.search)
+    reasoning = think.get("reasoning", "")
+    ctx, sources = "", []
+    if think.get("needs_search"):
+        sq = (think.get("search_query") or "").strip() or q
+        results = run_search(sq[:200], req.domains or None)
+        ctx = build_context(sq, results)
+        sources = sources_from(results)
 
-    # Build messages
-    system = make_system(ctx)
-    msgs   = [{"role": "system", "content": system}]
-
-    for h in req.history[-20:]:
-        if isinstance(h, dict) and h.get("role") and h.get("content"):
-            msgs.append({"role": h["role"], "content": str(h["content"])[:1500]})
-
-    user_msg = (
-        f"[Today is {today_str()}. Use live data from system context.]\n\n{user_input}"
-        if ctx else
-        f"[Today is {today_str()}]\n\n{user_input}"
-    )
-    msgs.append({"role": "user", "content": user_msg})
-
+    # ── 6. Answer ──
+    msgs = [{"role": "system", "content": make_system(ctx)}]
+    for h in history:
+        msgs.append({"role": h["role"], "content": str(h["content"])[:1500]})
+    msgs.append({"role": "user", "content": f"[Today is {today_str()}]\n\n{req.message}"})
+    codey = re.search(r'\b(code|program|script|function|html|css|javascript|python|java|c\+\+|app|website|game)\b', q, re.I)
     try:
-        reply, _ = call_patient(
-            msgs, CHAT_MODELS,
-            max_tokens=700, temperature=0.65, top_p=0.9, max_wait=50.0,
-        )
-        return {"reply": reply, "thinking": reasoning,
-                "searched": found, "sources": sources}
-
-    except RuntimeError as exc:
-        # Extract wait time from error — never expose internal names
-        parts    = str(exc).split("|", 1)
-        wait_str = parts[1].strip() if len(parts) == 2 else "a few minutes"
-        return {
-            "reply": (
-                f"Zippy is taking a short break due to high demand. 🔄\n\n"
-                f"Please wait **{wait_str}** and try again — "
-                f"Zippy will be back shortly!"
-            ),
-            "thinking": "",
-            "searched": False,
-            "sources":  [],
-        }
+        reply, _ = llm_patient(msgs, "chat", max_tokens=4000 if codey else 2000, temperature=0.6)
+        return _out(reply, reasoning, sources)
+    except RuntimeError as e:
+        return _busy(e)
