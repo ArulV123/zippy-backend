@@ -1162,8 +1162,30 @@ def reply_budget(p: dict, saver: str, study: bool, solve: bool, codey: bool) -> 
 FOLLOW_START_RE = re.compile(r'^\s*(and|but|so|then|also|why|how about|what about|ok|okay|yes|no|more|continue|again|'
                              r'what if|explain more|tell me more|go on|elaborate|simpler|shorter|longer|translate)\b', re.I)
 
+TOPIC_REF_RE = re.compile(r'\b(topic|chapter|lesson|subject|concept|same|above|previous|earlier|we discussed|you said|'
+                          r'you told|you explained|from (this|that|it|the answer)|on (this|that|it)|simpler|easier|shorter|'
+                          r'longer|version|rephrase|rewrite|summari[sz]e|in short|in detail|more detail|an example|'
+                          r'examples|explain again|elaborate|translate)\b', re.I)
+FILLER_RE = re.compile(r'\b(please|pls|plz|can|could|would|you|u|me|give|make|create|generate|prepare|write|show|some|a|an|the|'
+                       r'and|on|of|for|about|with|more|few|quick|short|easy|hard|medium|difficult|new|another|again|now|'
+                       r'questions?|qs?|mcqs?|quiz+e?s?|tests?|flash\s?cards?|flashcards?|cards?|revision|practice|notes?|'
+                       r'one|two|three|four|five|six|seven|eight|nine|ten|\d+|i|want|need|just|only|also|to|do|it|this|that)\b', re.I)
+
+def has_own_topic(q: str) -> bool:
+    rest = FILLER_RE.sub(" ", re.sub(r'[^\w\s]', ' ', q))
+    return len([w for w in rest.split() if len(w) > 2]) >= 1
+
 def is_followup(q: str) -> bool:
-    return bool(FOLLOWUP_RE.search(q) or FOLLOW_START_RE.search(q) or len(q.split()) <= 3)
+    return bool(FOLLOWUP_RE.search(q) or FOLLOW_START_RE.search(q) or TOPIC_REF_RE.search(q)
+                or len(q.split()) <= 3 or not has_own_topic(q))
+
+def topic_line(hist: list) -> str:
+    """~60 tokens: what this chat is about, so a new message never loses the thread."""
+    users = [h for h in hist if h["role"] == "user"][-2:]
+    last_bot = next((h for h in reversed(hist) if h["role"] == "assistant"), None)
+    parts = ["Asked: " + _gist(u["content"], 90) for u in users]
+    if last_bot: parts.append("Zippy: " + _gist(last_bot["content"], 110))
+    return "\n".join(parts)
 
 def _gist(text: str, n: int) -> str:
     t = re.sub(r'```[\s\S]*?```', ' [code] ', str(text))
@@ -1188,7 +1210,7 @@ def smart_history(hist: list, q: str, saver: str) -> tuple[list, str]:
     if saver == "quality":
         recent, older = hist[-6:], hist[-14:-6]
     elif not follow:
-        return [], ("" if saver == "max" else history_digest(hist[-6:]))
+        return [], (topic_line(hist) if saver == "max" else history_digest(hist[-6:]))
     else:
         recent, older = hist[-2:], hist[-10:-2]
     lu, la = (300, 900) if saver == "max" else (500, 1400)
@@ -1330,6 +1352,8 @@ def run_ocr(b64: str, mime: str, language: str = "") -> tuple[str, str]:
 QUIZ_RE = re.compile(r'\b(q+u+i+z+e?s?|quizz?es|qiuz+|quize+|mcqs?|multiple[- ]choice|objective(\s+type)?\s+questions?|'
                      r'trivia|quiz me|test me|test my|test on|test for|practice (questions|test|paper)|mock test|'
                      r'question paper|ask me (some |a few |\d+ )?questions|one[- ]word questions|true or false)\b'
+                     r'|(?:^|\b(?:give|make|create|generate|prepare|write|set|frame|ask|send)\s+(?:me\s+)?)'
+                     r'(?:\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|few|some)\s+(?:\w+\s+)?(?:questions?|qs|mcqs?)\b'
                      r'|வினாடி|வினா|க்விஸ்|क्विज़?|प्रश्नोत्तरी|ప్రశ్నోత్తరి|ക്വിസ്', re.I)
 QUIZ_NOT_RE = re.compile(r'\b(unit test|pytest|jest|test cases?|code|coding|program|function|script|html|css|javascript|'
                          r'python|java|c\+\+|react|app|website|api|speed test|blood test|covid test|typing test)\b', re.I)
@@ -1447,9 +1471,26 @@ Front: <question or term>
 Back: <short answer>
 (repeat Front/Back for every card)"""
 
-def make_flashcards(query: str, language: str, extra: str = "") -> dict | None:
-    m = re.search(r'\b(\d{1,2})\s*(?:flash ?cards?|cards?)\b', query, re.I)
-    n = max(4, min(30, int(m.group(1)))) if m else 10
+NUM_WORDS = {"one": 1, "single": 1, "two": 2, "couple": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+             "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "fifteen": 15, "twenty": 20,
+             "thirty": 30}
+
+def want_count(query: str, nouns: str, default: int, hi: int, after: str = "") -> int:
+    """'2 questions', 'two flash cards', '5 mcq', 'quiz of 3' → the exact number asked for."""
+    num = r'(\d{1,2}|' + "|".join(NUM_WORDS) + r')'
+    m = re.search(num + r'\s+(?:(?:quick|short|easy|hard|simple|important|more|good|mcq|multiple[- ]choice|true[- ]or[- ]false|'
+                  r'fill[- ]in[- ]the[- ]blanks?|revision|practice)\s+){0,2}(?:' + nouns + r')\b', query, re.I)
+    if not m:
+        m = re.search(r'(?:' + (after or nouns) + r')\s*(?:of|with|having|:|-)?\s*' + num + r'\b(?!\s*(?:th|st|nd|rd)\b)', query, re.I)
+    if not m: return default
+    v = m.group(1).lower()
+    v = int(v) if v.isdigit() else NUM_WORDS.get(v, default)
+    return max(1, min(hi, v))
+
+def make_flashcards(query: str, language: str, extra: str = "", ctx: str = "") -> dict | None:
+    asked = want_count(query, r'fla?s?h?[\s-]?c[ar]{2}ds?|flashcards?|cards?', 0, 30)
+    n = asked or 10
+    enough = (lambda k: k >= n or (k >= 3 and k >= n - 1)) if asked else (lambda k: k >= 3)
     system = (f"You write excellent study flashcards. Today is {today_str()}.\n"
               "Return ONLY valid JSON, no markdown:\n"
               '{"title": "short deck title", "cards": [{"front": "question or term", "back": "answer (1-3 short lines)"}]}\n'
@@ -1459,7 +1500,8 @@ def make_flashcards(query: str, language: str, extra: str = "") -> dict | None:
               "content: a key term → front is just the term (1-4 words), back its meaning; a formula → front its name, "
               "back the formula in $..$ plus a few words on the symbols; a date → front 'When …?', back starting with the "
               "year; fill-in → front a sentence with ____, back the missing word(s); a list → back 3-6 points, one per line.")
-    user = query + (f"\n\nBase the cards on this material:\n{extra[:4500]}" if extra else "")
+    user = query + (f"\n\nThe conversation so far (use its topic if the request doesn't name one):\n{ctx}" if ctx else "") + \
+           (f"\n\nBase the cards on this material:\n{extra[:4500]}" if extra else "")
     room = min(4000, n * 130 + 500)
     for attempt in range(2):
         try:
@@ -1480,7 +1522,7 @@ def make_flashcards(query: str, language: str, extra: str = "") -> dict | None:
             print(f"[cards] {e}"); continue
         cards = [{"front": str(c.get("front", "")).strip(), "back": str(c.get("back", "")).strip()}
                  for c in items if isinstance(c, dict) and c.get("front") and c.get("back")]
-        if len(cards) >= min(3, n):
+        if enough(len(cards)):
             return {"title": str(d.get("title") or "Flashcards").strip()[:80], "cards": cards[:n]}
         print(f"[cards] unusable reply (attempt {attempt + 1})")
     return None
@@ -1495,9 +1537,10 @@ Wrong: <a wrong answer>
 Why: <one sentence>
 (blank line, then Q2 …)"""
 
-def make_quiz(query: str, language: str, extra: str = "") -> dict | None:
-    m = re.search(r'\b(\d{1,2})\s*(?:questions?|qs?|mcqs?)\b', query, re.I)
-    n = max(3, min(15, int(m.group(1)))) if m else 5
+def make_quiz(query: str, language: str, extra: str = "", ctx: str = "") -> dict | None:
+    asked = want_count(query, r'questions?|qs?|mcqs?', 0, 15, r'questions?|qs?|mcqs?|quiz(?:zes)?|tests?')
+    n = asked or 5
+    enough = (lambda k: k >= n or (k >= 3 and k >= n - 1)) if asked else (lambda k: k >= 3)
     rules = (f"exactly {n} questions; exactly one correct answer each; plausible distractors; no 'all of the "
              f"above'; facts must be accurate; difficulty as requested (default: mixed easy→hard); maths in LaTeX $..$; "
              f"write everything in {language or 'English'}. Unless the user asked for one type, mix question types where "
@@ -1505,7 +1548,8 @@ def make_quiz(query: str, language: str, extra: str = "") -> dict | None:
              "fill in the blank (put ____ in the question, short answers); assertion-reason (CBSE style: question is "
              "'Assertion (A): … Reason (R): …' and the options are the 4 standard A/R choices); for reading comprehension "
              "add a 'passage'. Content only: no design, no HTML.")
-    user = query + (f"\n\nBase the quiz on this material:\n{extra[:4500]}" if extra else "")
+    user = query + (f"\n\nThe conversation so far (use its topic if the request doesn't name one):\n{ctx}" if ctx else "") + \
+           (f"\n\nBase the quiz on this material:\n{extra[:4500]}" if extra else "")
     room = min(4000, n * 220 + 600)          # unused room costs nothing; too little cuts the quiz off
     # 1) JSON
     system = (f"You write excellent multiple-choice quizzes. Today is {today_str()}.\nReturn ONLY valid JSON:\n"
@@ -1518,7 +1562,7 @@ def make_quiz(query: str, language: str, extra: str = "") -> dict | None:
                              "chat", max_tokens=room, temperature=0.4, json_mode=True)
         d = _parse_json(raw) or {}
         qs = _clean_quiz(d.get("questions") or _salvage(raw, "q"))
-        if len(qs) >= min(3, n):
+        if enough(len(qs)):
             title = d.get("title") or (re.search(r'"title"\s*:\s*"([^"]+)"', raw) or [None, None])[1] or "Quiz"
             return {"title": str(title).strip()[:80], "questions": qs[:n]}
         print("[quiz] JSON reply unusable → text format")
@@ -1529,7 +1573,7 @@ def make_quiz(query: str, language: str, extra: str = "") -> dict | None:
         raw, _ = llm_patient([{"role": "system", "content": f"You write excellent multiple-choice quizzes. Rules: {rules}\n{QUIZ_TEXT_FORMAT}"},
                               {"role": "user", "content": user}], "chat", max_tokens=room, temperature=0.4)
         qs = _clean_quiz(parse_text_quiz(raw))
-        if len(qs) >= min(3, n):
+        if enough(len(qs)):
             tm = re.search(r'^\s*\W*(?:title|quiz)\s*[:\-–—]\s*(.+?)\W*$', raw, re.I | re.M)
             return {"title": (tm.group(1).strip() if tm else "Quiz")[:80], "questions": qs[:n]}
         print("[quiz] text format unusable too")
@@ -2195,21 +2239,24 @@ def chat(req: ChatRequest):
                 srcs = sources_from(res)
         return extra, srcs
 
-    cards_wanted = False
-    if FLASH_RE.search(q) and not CODEY_RE.search(q):
-        extra, fsrc = school_material()
-        deck = make_flashcards(q, lang, extra)
-        if deck:
-            return _out("", f"Made {len(deck['cards'])} flashcards.", fsrc, flashcards=deck)
-        cards_wanted = True     # builder busy → plain Front/Back text below; the page puts it in the card layout
-
-    quiz_wanted = bool(QUIZ_RE.search(q)) and not QUIZ_NOT_RE.search(q) and not cards_wanted
-    if quiz_wanted:
-        extra, qsources = school_material()
-        quiz = make_quiz(q, lang, extra)
-        if quiz:
-            return _out("", f"Built a {len(quiz['questions'])}-question quiz.", qsources, quiz=quiz)
-        # quiz builder busy → answer with a plain-text quiz below (never code)
+    hist_ok = [h for h in (req.history or []) if isinstance(h, dict) and h.get("content") and h.get("role") in ("user", "assistant")]
+    study_ctx = (history_digest(hist_ok[-4:]) if not has_own_topic(q) or TOPIC_REF_RE.search(q) or FOLLOWUP_RE.search(q)
+                 else topic_line(hist_ok)) if hist_ok else ""
+    cards_wanted = bool(FLASH_RE.search(q)) and not CODEY_RE.search(q)
+    quiz_wanted = bool(QUIZ_RE.search(q)) and not QUIZ_NOT_RE.search(q) and \
+        (not cards_wanted or bool(re.search(r'\b(questions?|mcqs?|quiz+e?s?|tests?)\b', FLASH_RE.sub(" ", q), re.I)))
+    if cards_wanted or quiz_wanted:
+        extra, ssrc = school_material()
+        deck = make_flashcards(q, lang, extra, study_ctx) if cards_wanted else None
+        quiz = make_quiz(q, lang, extra, study_ctx) if quiz_wanted else None
+        if (deck or not cards_wanted) and (quiz or not quiz_wanted):
+            bits = ([f"{len(quiz['questions'])}-question quiz"] if quiz else []) + ([f"{len(deck['cards'])} flashcards"] if deck else [])
+            extra_out = {k: v for k, v in (("quiz", quiz), ("flashcards", deck)) if v}
+            return _out("", "Made " + " and ".join(bits) + ".", ssrc, **extra_out)
+        if deck and not quiz: return _out("", f"Made {len(deck['cards'])} flashcards.", ssrc, flashcards=deck)
+        if quiz and not deck: return _out("", f"Built a {len(quiz['questions'])}-question quiz.", ssrc, quiz=quiz)
+        # builders busy → plain text in a fixed format below; the page turns it into the quiz / cards
+        if not memory and study_ctx: memory = study_ctx
 
     # ── 4. Instant replies ──
     tl = re.sub(r'[^\w\s]', '', q.lower()).strip()
