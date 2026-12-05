@@ -4,3 +4,4 @@ groq
 pydantic
 requests
 python-multipart
+edge-tts
