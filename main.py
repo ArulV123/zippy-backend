@@ -346,7 +346,7 @@ MODEL_GONE_RE = re.compile(r'model[^\n]{0,90}?(not found|does not exist|decommis
 #  CORE CALLER — tries every provider / model / key until one answers
 # ─────────────────────────────────────────────────────────────────────
 def llm(messages: list[dict], role: str = "chat", max_tokens: int = 1500, temperature: float = 0.65,
-        top_p: float = 0.9, max_attempts: int = 40, budget: float = 100.0) -> tuple[str, str]:
+        top_p: float = 0.9, max_attempts: int = 40, budget: float = 100.0, json_mode: bool = False) -> tuple[str, str]:
     t_end, attempts = time.time() + budget, 0
     need = len(json.dumps(messages, ensure_ascii=False)) // 3 + max_tokens      # rough token estimate
     for p in PROVIDERS:
@@ -365,6 +365,10 @@ def llm(messages: list[dict], role: str = "chat", max_tokens: int = 1500, temper
                         "temperature": temperature, "top_p": top_p}
                 if p.name == "groq" and "qwen" in mid: body["reasoning_format"] = "hidden"
                 if p.name == "pollinations": body.pop("top_p", None); body["private"] = True
+                if json_mode:
+                    body["response_format"] = {"type": "json_object"}
+                    if p.name in ("groq", "cerebras") and "gpt-oss" in mid:
+                        body["reasoning_effort"] = "low"          # don't spend the reply budget on thinking
                 try:
                     r = HTTP.post(p.base + p.chat_path, json=body, timeout=min(60, left),
                                   headers={**_auth(key), **p.headers})
@@ -376,6 +380,13 @@ def llm(messages: list[dict], role: str = "chat", max_tokens: int = 1500, temper
                 except Exception as e:
                     print(f"[err] {p.name} / {mid}: {type(e).__name__}"); _cool(p.name, ki, mid, 20); continue
                 _note_limits(p.name, ki, mid, r.headers)
+                if json_mode and r.status_code == 400 and re.search(r'response_format|json|reasoning', r.text[:500], re.I):
+                    body.pop("response_format", None); body.pop("reasoning_effort", None)   # model can't do JSON mode
+                    try:
+                        r = HTTP.post(p.base + p.chat_path, json=body, timeout=min(60, max(5, t_end - time.time())),
+                                      headers={**_auth(key), **p.headers})
+                    except Exception:
+                        _cool(p.name, ki, mid, 20); continue
                 if r.status_code == 200:
                     try:
                         js = r.json(); text = clean_reply(_content(js)); _usage(p.name, js)
@@ -438,10 +449,10 @@ def horde_text(messages: list[dict], max_len: int = 400, timeout: float = 150) -
     return None
 
 
-def llm_patient(messages, role="chat", max_tokens=1500, temperature=0.65, top_p=0.9, max_wait=40.0):
+def llm_patient(messages, role="chat", max_tokens=1500, temperature=0.65, top_p=0.9, max_wait=40.0, json_mode=False):
     """Never gives up easily: waits for a free slot, then falls back to keyless AI Horde."""
     try:
-        return llm(messages, role, max_tokens, temperature, top_p)
+        return llm(messages, role, max_tokens, temperature, top_p, json_mode=json_mode)
     except RuntimeError as e:
         if "QUOTA_EXCEEDED" not in str(e): raise
     if role == "fast":                                  # small models busy → try the big ones before waiting
@@ -976,7 +987,7 @@ def curriculum_query(q: str) -> str:
                   r'mcqs?|notes?|about|on|for|me)\b', ' ', q, flags=re.I)
     base = re.sub(r'\s+', ' ', base).strip()[:120]
     board = "" if re.search(r'\b(cbse|icse|isc|samacheer|state board)\b', q, re.I) else "NCERT "
-    return f"{board}{base} latest textbook {academic_session()} chapters"
+    return f"{board}{base} new textbook {academic_session()} chapters"
 
 
 # ── MASTER SEARCH (all sources in parallel + 5-minute cache) ──────────
@@ -993,7 +1004,9 @@ def run_search(q: str, domains: list[str] | None = None) -> list[dict]:
 
     special_fns = [search_crypto, search_metals, search_forex, search_fuel, search_weather, search_country]
     futs = {EXEC.submit(fn, q): fn.__name__ for fn in special_fns}
-    futs[EXEC.submit(search_news, q, domains)] = "search_news"
+    curric_q = bool(CURRIC_RE.search(q))
+    if not curric_q:                      # school-book lookups never need news headlines
+        futs[EXEC.submit(search_news, q, domains)] = "search_news"
     futs[EXEC.submit(search_wikipedia, q)] = "search_wikipedia"
     curric = bool(CURRIC_RE.search(q))
     if curric or not NEWSY_RE.search(q):
@@ -1321,6 +1334,103 @@ QUIZ_RE = re.compile(r'\b(q+u+i+z+e?s?|quizz?es|qiuz+|quize+|mcqs?|multiple[- ]c
 QUIZ_NOT_RE = re.compile(r'\b(unit test|pytest|jest|test cases?|code|coding|program|function|script|html|css|javascript|'
                          r'python|java|c\+\+|react|app|website|api|speed test|blood test|covid test|typing test)\b', re.I)
 
+def _salvage(raw: str, key: str) -> list[dict]:
+    """A reply cut off mid-way still holds complete objects: keep every one that parses and has `key`."""
+    out, stack, in_str, esc = [], [], False, False
+    for i, ch in enumerate(raw or ""):
+        if in_str:
+            if esc: esc = False
+            elif ch == "\\": esc = True
+            elif ch == '"': in_str = False
+        elif ch == '"': in_str = True
+        elif ch == "{": stack.append(i)
+        elif ch == "}" and stack:
+            start = stack.pop()
+            chunk = raw[start:i + 1]
+            if f'"{key}"' in chunk:
+                try:
+                    o = json.loads(chunk)
+                    if isinstance(o, dict) and key in o: out.append(o)
+                except Exception:
+                    pass
+    return out
+
+OPT_RE = re.compile(r'^\s*[\(\[]?([A-Fa-f])[\)\].:]\s+(.+)$')
+ANS_RE = re.compile(r'^\s*(?:correct\s+)?(?:answer|ans)\s*[:\-–—]?\s*[\(\[]?([A-Fa-f])\b[\)\]]?\s*[-–—:.)]?\s*(.*)$', re.I)
+WHY_RE = re.compile(r'^\s*(?:why|explanation|reason)\s*[:\-–—]\s*(.+)$', re.I)
+QNUM_RE = re.compile(r'^\s*(?:q(?:uestion)?\s*)?(\d{1,2})\s*[.):\-]\s*(.+)$', re.I)
+KEYLINE_RE = re.compile(r'^\s*(?:q\s*)?(\d{1,2})\s*[.):\-]?\s*[\(\[]?([A-Fa-f])[\)\]]?\s*(?:[-–—:.]\s*(.*))?$')
+
+def parse_text_quiz(text: str) -> list[dict]:
+    """Turns a plain-text MCQ list (questions, A-D options, answers inline or in an answer key) into quiz items."""
+    t = re.sub(r'(^|\s)_([^_\n]+)_(?=\s|$)', r'\1\2', re.sub(r'[*`#]+', '', text or ""))
+    qs, cur, keymode, key = [], None, False, {}
+    for line in t.split("\n"):
+        if not line.strip(): continue
+        if re.match(r'^\s*(answers?|answer key|solutions?)\s*[:\-]?\s*$', line, re.I):
+            keymode = True; continue
+        k = KEYLINE_RE.match(line)
+        if (keymode or (cur is None and qs)) and k:
+            key[int(k.group(1))] = (k.group(2).upper(), (k.group(3) or "").strip()); continue
+        o = OPT_RE.match(line)
+        if o and cur is not None and not keymode:
+            cur["opts"].append(o.group(2).strip()); continue
+        a = ANS_RE.match(line)
+        if a and cur is not None:
+            cur["ans"] = a.group(1).upper(); cur["why"] = a.group(2).strip() or cur.get("why", ""); continue
+        cw = re.match(r'^\s*(correct|right|wrong|incorrect)\s*(?:answer)?\s*[:\-–—]\s*(.+)$', line, re.I)
+        if cw and cur is not None:
+            if cw.group(1).lower() in ("correct", "right"): cur["right"] = cw.group(2).strip()
+            else: cur.setdefault("wrongs", []).append(cw.group(2).strip())
+            continue
+        w = WHY_RE.match(line)
+        if w and cur is not None:
+            cur["why"] = w.group(1).strip(); continue
+        qm = QNUM_RE.match(line)
+        if qm and not keymode and not OPT_RE.match(qm.group(2)):
+            cur = {"n": int(qm.group(1)), "q": qm.group(2).strip(), "opts": [], "ans": None, "why": ""}
+            qs.append(cur); continue
+    out = []
+    for q in qs:
+        if q.get("right") and (len(q.get("wrongs", [])) >= 2 or q["right"].lower().rstrip(".") in ("true", "false", "yes", "no")):
+            out.append({"q": q["q"], "correct": q["right"], "wrong": q.get("wrongs", [])[:3], "explain": q["why"]}); continue
+        if q["ans"] is None and q["n"] in key: q["ans"], q["why"] = key[q["n"]][0], key[q["n"]][1] or q["why"]
+        idx = "ABCDEF".find(q["ans"] or "?")
+        if 2 <= len(q["opts"]) <= 6 and 0 <= idx < len(q["opts"]):
+            out.append({"q": q["q"], "options": q["opts"], "answer": idx, "explain": q["why"]})
+    return out
+
+def _clean_quiz(items: list) -> list[dict]:
+    qs = []
+    for item in items or []:
+        if not isinstance(item, dict): continue
+        if item.get("correct") and isinstance(item.get("wrong"), list):     # {"correct": "...", "wrong": [...]}
+            right = str(item["correct"]).strip()
+            wrong = [str(w).strip() for w in item["wrong"] if str(w).strip() and str(w).strip().lower() != right.lower()]
+            wrong = list(dict.fromkeys(wrong))[:3]
+            tf = right.lower().rstrip(".") in ("true", "false", "yes", "no")
+            if tf: wrong = [("False" if right.lower().startswith(("t", "y")) else "True")]
+            if right and (len(wrong) >= 2 or tf):
+                item = {**item, "options": [right] + wrong, "answer": 0}
+        opts = [str(o).strip() for o in item.get("options", []) if str(o).strip()]
+        opts = [re.sub(r'^[\(\[]?[A-Fa-f][\)\].:]\s+', '', o) for o in opts]          # "A) Paris" → "Paris"
+        ans = item.get("answer")
+        if isinstance(ans, str) and ans.strip().isdigit(): ans = int(ans)
+        if isinstance(ans, str) and ans.strip()[:1].upper() in "ABCDEF" and len(ans.strip()) <= 3:
+            ans = "ABCDEF".index(ans.strip()[:1].upper())
+        if isinstance(ans, str) and ans.strip() in opts: ans = opts.index(ans.strip())
+        if not (2 <= len(opts) <= 6 and isinstance(ans, int) and 0 <= ans < len(opts) and item.get("q")):
+            continue
+        if len({o.lower() for o in opts}) != len(opts):      # duplicate options → ambiguous question, drop it
+            continue
+        correct = opts[ans]
+        random.shuffle(opts)                     # models love putting the answer first
+        one = {"q": str(item["q"]).strip(), "options": opts, "answer": opts.index(correct),
+               "explain": str(item.get("explain", "")).strip()}
+        if str(item.get("passage") or "").strip(): one["passage"] = str(item["passage"]).strip()[:1500]
+        qs.append(one)
+    return qs
+
 def _parse_json(raw: str):
     raw = re.sub(r"```(?:json)?|```", "", raw)
     a, b = raw.find("{"), raw.rfind("}")
@@ -1330,7 +1440,12 @@ def _parse_json(raw: str):
         try: return json.loads(re.sub(r',\s*([}\]])', r'\1', raw[a:b + 1]))
         except Exception: return None
 
-FLASH_RE = re.compile(r'\b(flash ?cards?|revision cards?|memory cards?|cue cards?)\b', re.I)
+FLASH_RE = re.compile(r'\b(fla?s?h?[\s-]?c[ar]{2}ds?|flashcard\w*|revision cards?|memory cards?|cue cards?|study cards?)\b', re.I)
+CARDS_TEXT_FORMAT = """Write ONLY the card text, no design, no HTML, no code, no tables, in EXACTLY this format:
+Title: <deck title>
+Front: <question or term>
+Back: <short answer>
+(repeat Front/Back for every card)"""
 
 def make_flashcards(query: str, language: str, extra: str = "") -> dict | None:
     m = re.search(r'\b(\d{1,2})\s*(?:flash ?cards?|cards?)\b', query, re.I)
@@ -1340,56 +1455,86 @@ def make_flashcards(query: str, language: str, extra: str = "") -> dict | None:
               '{"title": "short deck title", "cards": [{"front": "question or term", "back": "answer (1-3 short lines)"}]}\n'
               f"Rules: exactly {n} cards; one fact per card; fronts are clear questions or key terms; backs are short, "
               f"accurate and exam-ready; cover the most important points first; maths in LaTeX ($...$); "
-              f"write everything in {language or 'English'}.")
+              f"write everything in {language or 'English'}. Content only, no design or HTML. Shape each card to its "
+              "content: a key term → front is just the term (1-4 words), back its meaning; a formula → front its name, "
+              "back the formula in $..$ plus a few words on the symbols; a date → front 'When …?', back starting with the "
+              "year; fill-in → front a sentence with ____, back the missing word(s); a list → back 3-6 points, one per line.")
     user = query + (f"\n\nBase the cards on this material:\n{extra[:4500]}" if extra else "")
+    room = min(4000, n * 130 + 500)
     for attempt in range(2):
         try:
-            raw, _ = llm_patient([{"role": "system", "content": system}, {"role": "user", "content": user}],
-                                 "chat", max_tokens=min(2500, n * 90 + 250), temperature=0.4)
+            if attempt == 0:
+                raw, _ = llm_patient([{"role": "system", "content": system}, {"role": "user", "content": user}],
+                                     "chat", max_tokens=room, temperature=0.4, json_mode=True)
+                d = _parse_json(raw) or {}
+                items = d.get("cards") or _salvage(raw, "front")
+            else:   # plain text fallback:  Front: … / Back: …
+                raw, _ = llm_patient([{"role": "system", "content": system.split("Return ONLY")[0] + "Rules:" + system.split("Rules:", 1)[1] + "\n" +
+                                       f"Write exactly {n} cards as plain text, each as two lines:\nFront: <question>\nBack: <answer>\n"
+                                       "Start with 'Title: <deck title>'. No other text."},
+                                      {"role": "user", "content": user}], "chat", max_tokens=room, temperature=0.4)
+                d = {"title": (re.search(r'^\s*title\s*:\s*(.+)$', raw, re.I | re.M) or [None, None])[1]}
+                items = [{"front": f.strip(), "back": b.strip()} for f, b in
+                         re.findall(r'front\s*:\s*(.+?)\s*\n\s*back\s*:\s*(.+?)(?=\n\s*front\s*:|\Z)', raw, re.I | re.S)]
         except Exception as e:
-            print(f"[cards] {e}"); return None
-        d = _parse_json(raw) or {}
+            print(f"[cards] {e}"); continue
         cards = [{"front": str(c.get("front", "")).strip(), "back": str(c.get("back", "")).strip()}
-                 for c in d.get("cards", []) if isinstance(c, dict) and c.get("front") and c.get("back")]
+                 for c in items if isinstance(c, dict) and c.get("front") and c.get("back")]
         if len(cards) >= min(3, n):
             return {"title": str(d.get("title") or "Flashcards").strip()[:80], "cards": cards[:n]}
-        print(f"[cards] bad JSON (attempt {attempt + 1})")
+        print(f"[cards] unusable reply (attempt {attempt + 1})")
     return None
+
+QUIZ_TEXT_FORMAT = """Write the quiz in EXACTLY this plain-text format (no extra text, no code):
+Title: <short title>
+Q1. <question>
+Correct: <the correct answer>
+Wrong: <a wrong answer>
+Wrong: <a wrong answer>
+Wrong: <a wrong answer>
+Why: <one sentence>
+(blank line, then Q2 …)"""
 
 def make_quiz(query: str, language: str, extra: str = "") -> dict | None:
     m = re.search(r'\b(\d{1,2})\s*(?:questions?|qs?|mcqs?)\b', query, re.I)
     n = max(3, min(15, int(m.group(1)))) if m else 5
-    system = (f"You write excellent multiple-choice quizzes. Today is {today_str()}.\n"
-              f"Return ONLY valid JSON, no markdown:\n"
-              '{"title": "short quiz title", "questions": [{"q": "question", "options": ["A","B","C","D"], '
-              '"answer": 0, "explain": "1-2 sentence explanation"}]}\n'
-              f"Rules: exactly {n} questions; 4 options each; exactly one correct; 'answer' is the 0-based index of "
-              f"the correct option; plausible distractors; no 'all of the above'; facts must be accurate; "
-              f"difficulty as requested (default: mixed easy→hard); write everything in {language or 'English'}.")
+    rules = (f"exactly {n} questions; exactly one correct answer each; plausible distractors; no 'all of the "
+             f"above'; facts must be accurate; difficulty as requested (default: mixed easy→hard); maths in LaTeX $..$; "
+             f"write everything in {language or 'English'}. Unless the user asked for one type, mix question types where "
+             "they suit the topic: normal MCQ (3 wrong answers); true/false (correct is 'True' or 'False', one wrong); "
+             "fill in the blank (put ____ in the question, short answers); assertion-reason (CBSE style: question is "
+             "'Assertion (A): … Reason (R): …' and the options are the 4 standard A/R choices); for reading comprehension "
+             "add a 'passage'. Content only: no design, no HTML.")
     user = query + (f"\n\nBase the quiz on this material:\n{extra[:4500]}" if extra else "")
-    for attempt in range(2):
-        try:
-            raw, _ = llm_patient([{"role": "system", "content": system}, {"role": "user", "content": user}],
-                                 "chat", max_tokens=min(3000, n * 140 + 300), temperature=0.5)
-        except Exception as e:
-            print(f"[quiz] {e}"); return None
-        d = _parse_json(raw)
-        qs = []
-        for item in (d or {}).get("questions", []):
-            opts = [str(o).strip() for o in item.get("options", []) if str(o).strip()]
-            ans = item.get("answer")
-            if isinstance(ans, str) and ans.strip().isdigit(): ans = int(ans)
-            if isinstance(ans, str) and len(ans.strip()) == 1 and ans.strip().upper() in "ABCDEF":
-                ans = "ABCDEF".index(ans.strip().upper())
-            if not (2 <= len(opts) <= 6 and isinstance(ans, int) and 0 <= ans < len(opts) and item.get("q")):
-                continue
-            correct = opts[ans]
-            random.shuffle(opts)                     # models love putting the answer first
-            qs.append({"q": str(item["q"]).strip(), "options": opts, "answer": opts.index(correct),
-                       "explain": str(item.get("explain", "")).strip()})
+    room = min(4000, n * 220 + 600)          # unused room costs nothing; too little cuts the quiz off
+    # 1) JSON
+    system = (f"You write excellent multiple-choice quizzes. Today is {today_str()}.\nReturn ONLY valid JSON:\n"
+              '{"title": "short quiz title", "questions": [{"q": "question", "correct": "the right answer", '
+              '"wrong": ["wrong 1", "wrong 2", "wrong 3"], "explain": "1-2 sentences why the right answer is right", '
+              '"passage": "(only for reading comprehension)"}]}\n'
+              f"Work out each answer carefully before writing it in 'correct'. Every 'wrong' must be clearly wrong. Rules: {rules}")
+    try:
+        raw, _ = llm_patient([{"role": "system", "content": system}, {"role": "user", "content": user}],
+                             "chat", max_tokens=room, temperature=0.4, json_mode=True)
+        d = _parse_json(raw) or {}
+        qs = _clean_quiz(d.get("questions") or _salvage(raw, "q"))
         if len(qs) >= min(3, n):
-            return {"title": str(d.get("title") or "Quiz").strip()[:80], "questions": qs[:n]}
-        print(f"[quiz] bad JSON (attempt {attempt + 1})")
+            title = d.get("title") or (re.search(r'"title"\s*:\s*"([^"]+)"', raw) or [None, None])[1] or "Quiz"
+            return {"title": str(title).strip()[:80], "questions": qs[:n]}
+        print("[quiz] JSON reply unusable → text format")
+    except Exception as e:
+        print(f"[quiz] json: {e}")
+    # 2) plain text in a fixed format, turned into the interactive quiz here
+    try:
+        raw, _ = llm_patient([{"role": "system", "content": f"You write excellent multiple-choice quizzes. Rules: {rules}\n{QUIZ_TEXT_FORMAT}"},
+                              {"role": "user", "content": user}], "chat", max_tokens=room, temperature=0.4)
+        qs = _clean_quiz(parse_text_quiz(raw))
+        if len(qs) >= min(3, n):
+            tm = re.search(r'^\s*\W*(?:title|quiz)\s*[:\-–—]\s*(.+?)\W*$', raw, re.I | re.M)
+            return {"title": (tm.group(1).strip() if tm else "Quiz")[:80], "questions": qs[:n]}
+        print("[quiz] text format unusable too")
+    except Exception as e:
+        print(f"[quiz] text: {e}")
     return None
 
 
@@ -2050,13 +2195,15 @@ def chat(req: ChatRequest):
                 srcs = sources_from(res)
         return extra, srcs
 
+    cards_wanted = False
     if FLASH_RE.search(q) and not CODEY_RE.search(q):
         extra, fsrc = school_material()
         deck = make_flashcards(q, lang, extra)
         if deck:
             return _out("", f"Made {len(deck['cards'])} flashcards.", fsrc, flashcards=deck)
+        cards_wanted = True     # builder busy → plain Front/Back text below; the page puts it in the card layout
 
-    quiz_wanted = bool(QUIZ_RE.search(q)) and not QUIZ_NOT_RE.search(q)
+    quiz_wanted = bool(QUIZ_RE.search(q)) and not QUIZ_NOT_RE.search(q) and not cards_wanted
     if quiz_wanted:
         extra, qsources = school_material()
         quiz = make_quiz(q, lang, extra)
@@ -2092,8 +2239,9 @@ def chat(req: ChatRequest):
     study = bool(STUDY_RE.search(q)) or quiz_wanted
     sysmsg = make_system(ctx, study=study and not quiz_wanted, curric=curric, rules=rules, memory=memory, q=q)
     if quiz_wanted:
-        sysmsg += ("\n## QUIZ\nWrite the quiz as plain text: numbered questions, options A-D, then an 'Answers' "
-                   "section with one-line explanations. Do NOT write any code.\n")
+        sysmsg += "\n## QUIZ\n" + QUIZ_TEXT_FORMAT + "\n"
+    if cards_wanted:
+        sysmsg += "\n## FLASHCARDS\n" + CARDS_TEXT_FORMAT + "\n"
     if practice:
         sysmsg += PRACTICE_FORMAT
     elif solve and not quiz_wanted:
