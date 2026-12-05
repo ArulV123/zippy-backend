@@ -24,7 +24,9 @@ OPTIONAL free keys (Render → Environment). Each may have extras: NAME_1 … NA
 Render start command:  uvicorn main:app --host 0.0.0.0 --port $PORT
 """
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
+from collections import OrderedDict
+import asyncio
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FutTimeout
@@ -282,6 +284,60 @@ def _content(d: dict) -> str:
         c = "".join(x.get("text", "") for x in c if isinstance(x, dict))
     return c or ""
 
+# ── Limits the providers report (x-ratelimit-* headers): skip a model BEFORE calling it if the call can't fit ──
+LIMITS: dict[tuple, dict] = {}
+USAGE = {"date": "", "ai_calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "saved_answers": 0,
+         "skipped_calls": 0, "by_provider": {}}
+
+def _dur(v) -> float:
+    if not v: return 0.0
+    m = re.fullmatch(r'\s*(?:(\d+)h)?(?:(\d+)m(?!s))?(?:([\d.]+)s)?(?:([\d.]+)ms)?\s*', str(v))
+    if not m:
+        try: return float(v)
+        except ValueError: return 0.0
+    h, mi, se, ms = m.groups()
+    return int(h or 0) * 3600 + int(mi or 0) * 60 + float(se or 0) + float(ms or 0) / 1000
+
+def _note_limits(pn: str, ki: int, mid: str, hdr) -> None:
+    rr, rt = hdr.get("x-ratelimit-remaining-requests"), hdr.get("x-ratelimit-remaining-tokens")
+    if rr is None and rt is None: return
+    now = time.time()
+    try:
+        d = {"ts": now,
+             "req_left": int(float(rr)) if rr is not None else None, "req_limit": hdr.get("x-ratelimit-limit-requests"),
+             "req_reset": now + (_dur(hdr.get("x-ratelimit-reset-requests")) or 600),
+             "tok_left": int(float(rt)) if rt is not None else None,
+             "tok_reset": now + (_dur(hdr.get("x-ratelimit-reset-tokens")) or 60)}
+    except ValueError:
+        return
+    LIMITS[(pn, ki, mid)] = d
+    if d["req_left"] is not None and d["req_left"] <= 0:                   # daily allowance used up
+        cooldown[(pn, ki, mid)] = max(cooldown.get((pn, ki, mid), 0), d["req_reset"] or now + 600)
+
+def _fits(pn: str, ki: int, mid: str, need_tokens: int) -> bool:
+    d = LIMITS.get((pn, ki, mid))
+    if not d or d["tok_left"] is None: return True
+    now = time.time()
+    if now >= d["tok_reset"]: return True                                 # the per-minute window has refilled
+    return d["tok_left"] >= need_tokens
+
+def _new_day() -> None:
+    today = _now().strftime("%Y-%m-%d")
+    if USAGE["date"] != today:
+        USAGE.update(date=today, ai_calls=0, prompt_tokens=0, completion_tokens=0, saved_answers=0,
+                     skipped_calls=0, by_provider={})
+
+def _usage(pn: str, js: dict) -> None:
+    _new_day()
+    u = (js or {}).get("usage") or {}
+    USAGE["ai_calls"] += 1
+    USAGE["prompt_tokens"] += int(u.get("prompt_tokens") or 0)
+    USAGE["completion_tokens"] += int(u.get("completion_tokens") or 0)
+    USAGE["by_provider"][pn] = USAGE["by_provider"].get(pn, 0) + 1
+
+def count_saved() -> None:
+    _new_day(); USAGE["saved_answers"] += 1
+
 MODEL_GONE_RE = re.compile(r'model[^\n]{0,90}?(not found|does not exist|decommission|not available|invalid|unknown|'
                            r'no longer|not supported|deprecated)|no endpoints found|not a valid model|model_not_found', re.I)
 
@@ -292,6 +348,7 @@ MODEL_GONE_RE = re.compile(r'model[^\n]{0,90}?(not found|does not exist|decommis
 def llm(messages: list[dict], role: str = "chat", max_tokens: int = 1500, temperature: float = 0.65,
         top_p: float = 0.9, max_attempts: int = 40, budget: float = 100.0) -> tuple[str, str]:
     t_end, attempts = time.time() + budget, 0
+    need = len(json.dumps(messages, ensure_ascii=False)) // 3 + max_tokens      # rough token estimate
     for p in PROVIDERS:
         models = p.models.get(role) or ([] if role == "vision" else p.models["chat"])
         for mid in models:
@@ -299,6 +356,8 @@ def llm(messages: list[dict], role: str = "chat", max_tokens: int = 1500, temper
             if all(time.time() < key_dead.get((p.name, k), 0) for k in range(len(p.keys))): break
             for ki, key in enumerate(p.keys):
                 if not _avail(p.name, ki, mid): continue
+                if not _fits(p.name, ki, mid, need):                       # would be refused (429) → don't even try
+                    _new_day(); USAGE["skipped_calls"] += 1; continue
                 left = t_end - time.time()
                 if attempts >= max_attempts or left < 5: break
                 attempts += 1
@@ -316,8 +375,10 @@ def llm(messages: list[dict], role: str = "chat", max_tokens: int = 1500, temper
                     print(f"[down] {p.name} unreachable — skipping it for 60s"); break
                 except Exception as e:
                     print(f"[err] {p.name} / {mid}: {type(e).__name__}"); _cool(p.name, ki, mid, 20); continue
+                _note_limits(p.name, ki, mid, r.headers)
                 if r.status_code == 200:
-                    try: text = clean_reply(_content(r.json()))
+                    try:
+                        js = r.json(); text = clean_reply(_content(js)); _usage(p.name, js)
                     except Exception: text = ""
                     if text:
                         print(f"[ok] {p.name}#{ki} / {mid}")
@@ -383,6 +444,11 @@ def llm_patient(messages, role="chat", max_tokens=1500, temperature=0.65, top_p=
         return llm(messages, role, max_tokens, temperature, top_p)
     except RuntimeError as e:
         if "QUOTA_EXCEEDED" not in str(e): raise
+    if role == "fast":                                  # small models busy → try the big ones before waiting
+        try:
+            return llm(messages, "chat", max_tokens, temperature, top_p, budget=60)
+        except RuntimeError:
+            pass
     soonest = _soonest(role)
     if PROVIDERS and 0 < soonest <= max_wait:
         print(f"[patient] all busy — waiting {soonest:.0f}s")
@@ -416,7 +482,8 @@ async def lifespan(app: FastAPI):
     yield
 
 app = FastAPI(lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"],
+                   expose_headers=["X-Voice"])
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -458,20 +525,26 @@ def run_thinking(q: str, timeout: float = 7.0) -> dict:
     return box[0] if box else {"needs_search": False, "search_query": "", "reasoning": "Answered from knowledge."}
 
 def decide_search(q: str, hint) -> dict:
+    if CURRIC_RE.search(q):
+        return {"needs_search": True, "search_query": curriculum_query(q),
+                "reasoning": "Checked the newest textbook and syllabus online."}
     live, nolive = bool(LIVE_RE.search(q)), bool(NO_LIVE_RE.search(q))
     words = len(q.split())
     if nolive and not live:
         return {"needs_search": False, "search_query": "", "reasoning": "Answerable without live data."}
-    if live and words <= 14:
-        return {"needs_search": True, "search_query": q[:140], "reasoning": "Needs current information."}
-    if live or hint is True:
-        r = run_thinking(q)                                  # long question → let AI write a good query
-        if not r.get("needs_search") and live:
-            r = {"needs_search": True, "search_query": q[:140], "reasoning": "Needs current information."}
-        return r
-    if words <= 4:
-        return {"needs_search": False, "search_query": "", "reasoning": "Short conversational message."}
-    return run_thinking(q)
+    if live or hint is True:          # decided by rules — no extra AI call, so no quota spent here
+        return {"needs_search": True, "search_query": compact_query(q), "reasoning": "Needs current information."}
+    return {"needs_search": False, "search_query": "", "reasoning": "Answered from knowledge."}
+
+FILLER = {"please", "pls", "can", "could", "would", "you", "tell", "me", "give", "show", "what", "whats", "is", "are",
+          "the", "a", "an", "about", "of", "for", "to", "do", "does", "i", "want", "know", "need", "kindly", "hey",
+          "zippy", "explain", "describe", "find", "search", "look", "up", "and", "in", "on"}
+
+def compact_query(q: str) -> str:
+    """Short search-engine style query from a long chatty question (no AI needed)."""
+    words = re.findall(r"[\w'+.%-]+", q)
+    keep = [w for w in words if w.lower() not in FILLER] or words
+    return " ".join(keep[:14])[:140]
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -793,6 +866,119 @@ def search_country(q: str):
     except Exception as e:
         print(f"[country] {e}"); return None
 
+# ── WEB SEARCH (free, no key): DuckDuckGo HTML → Mojeek, then read the best pages ──
+import html as _html
+from urllib.parse import parse_qs, unquote
+BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+              "Chrome/131.0 Safari/537.36")
+SKIP_SITES = re.compile(r'youtube\.com|youtu\.be|facebook\.com|instagram\.com|twitter\.com|x\.com|pinterest\.|'
+                        r'tiktok\.com|linkedin\.com|quora\.com|reddit\.com|play\.google\.com|apps\.apple\.com', re.I)
+TRUSTED_EDU = re.compile(r'ncert\.nic\.in|cbseacademic\.nic\.in|cbse\.gov\.in|education\.gov\.in|nios\.ac\.in|'
+                         r'diksha\.gov\.in|ncert\.gov\.in|\.gov\.in|\.nic\.in', re.I)
+
+def _clean_text(h: str) -> str:
+    h = re.sub(r'(?is)<(script|style|noscript|svg|head|nav|footer|form|iframe)\b.*?</\1>', ' ', h)
+    h = re.sub(r'(?i)<br\s*/?>|</(p|div|li|tr|h[1-6]|section|article|td|option)>', '\n', h)
+    h = re.sub(r'<[^>]+>', ' ', h)
+    h = _html.unescape(h)
+    lines = [re.sub(r'[ \t\xa0]+', ' ', l).strip() for l in h.split('\n')]
+    return '\n'.join(l for l in lines if l)
+
+def _ddg(q: str) -> list[dict]:
+    r = HTTP.post("https://html.duckduckgo.com/html/", data={"q": q, "kl": "in-en"}, timeout=8,
+                  headers={"User-Agent": BROWSER_UA, "Referer": "https://html.duckduckgo.com/"})
+    out = []
+    for block in re.split(r'(?=<div[^>]+class="[^"]*\bresult\b)', r.text)[1:]:
+        if re.match(r'<div[^>]*\bresult--ad\b', block): continue
+        a = re.search(r'<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', block, re.S)
+        if not a: continue
+        href = _html.unescape(a.group(1))
+        if "uddg=" in href:
+            href = unquote(parse_qs(urlparse(href if href.startswith("http") else "https:" + href).query).get("uddg", [""])[0])
+        sn = re.search(r'class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</(?:a|div)>', block, re.S)
+        out.append({"title": _clean_text(a.group(2)), "url": href, "snippet": _clean_text(sn.group(1)) if sn else ""})
+    return out
+
+def _mojeek(q: str) -> list[dict]:
+    r = HTTP.get("https://www.mojeek.com/search", params={"q": q}, timeout=8, headers={"User-Agent": BROWSER_UA})
+    out = []
+    for li in re.findall(r'<li[^>]*>(.*?)</li>', r.text, re.S):
+        a = re.search(r'<a[^>]+class="[^"]*title[^"]*"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', li, re.S) or \
+            re.search(r'<h2>\s*<a[^>]+href="(https?://[^"]+)"[^>]*>(.*?)</a>', li, re.S)
+        if not a: continue
+        sn = re.search(r'<p[^>]+class="[^"]*\bs\b[^"]*"[^>]*>(.*?)</p>', li, re.S)
+        out.append({"title": _clean_text(a.group(2)), "url": _html.unescape(a.group(1)), "snippet": _clean_text(sn.group(1)) if sn else ""})
+    return out
+
+def _relevant(text: str, keywords: list[str], limit: int = 1500) -> str:
+    lines = [l for l in text.split('\n') if len(l) > 2]
+    if not lines: return ""
+    want_ch = any(k in ("chapter", "chapters", "syllabus", "contents", "unit") for k in keywords)
+    scored = []
+    for i, l in enumerate(lines):
+        lo = l.lower()
+        sc = sum(2 for k in keywords if k in lo)
+        if want_ch and re.match(r'^(chapter|unit|lesson|ch\.?)\s*\d+|^\d{1,2}[.)]\s+\w', lo): sc += 3
+        if len(l) > 400: sc -= 1
+        scored.append((sc, i))
+    keep = sorted(i for sc, i in sorted(scored, reverse=True)[:60] if sc > 0)
+    out, size = [], 0
+    for i in keep:
+        if size > limit: break
+        out.append(lines[i]); size += len(lines[i]) + 1
+    return "\n".join(out) or "\n".join(lines[:25])[:limit]
+
+def _read_page(url: str, keywords: list[str]) -> str:
+    try:
+        r = HTTP.get(url, timeout=7, headers={"User-Agent": BROWSER_UA, "Accept": "text/html,*/*"})
+        if r.status_code != 200 or "html" not in r.headers.get("content-type", "html"): return ""
+        return _relevant(_clean_text(r.text[:600_000]), keywords)
+    except Exception as e:
+        print(f"[web] read {urlparse(url).hostname}: {type(e).__name__}"); return ""
+
+def search_web(q: str, prefer_edu: bool = False, pages: int = 3):
+    hits = []
+    for engine in (_ddg, _mojeek):
+        try:
+            hits = [h for h in engine(q) if h["url"].startswith("http") and not SKIP_SITES.search(h["url"])]
+            if hits: print(f"[web] {engine.__name__}: {len(hits)} results"); break
+        except Exception as e:
+            print(f"[web] {engine.__name__}: {e}")
+    if not hits: return None
+    if prefer_edu:   # official sources first, then the rest in search order
+        hits.sort(key=lambda h: 0 if TRUSTED_EDU.search(h["url"]) else 1)
+    hits = hits[:8]
+    keywords = [w for w in re.findall(r'[a-z0-9]+', q.lower()) if len(w) > 2 and w not in STOPWORDS]
+    texts = list(FEED_EXEC.map(lambda h: _read_page(h["url"], keywords), hits[:pages]))
+    parts = [f"Web results for '{q}' — searched {now_str()}:"]
+    for i, h in enumerate(hits[:6]):
+        parts.append(f"• {h['title']} ({_host(h['url'])})\n  {h['snippet']}")
+        if i < len(texts) and texts[i]:
+            parts.append(f"  --- page text ---\n  " + texts[i].replace("\n", "\n  "))
+    return {"source": "Web", "title": f"Web: {q}", "url": f"https://duckduckgo.com/?q={quote(q)}",
+            "content": "\n".join(parts)[:5000],
+            "articles": [{"title": h["title"], "url": h["url"], "source": _host(h["url"]), "site": _host(h["url"])}
+                         for h in hits[:5]]}
+
+# ── School curriculum (NCERT / CBSE / state boards) — always look up the newest books ──
+CURRIC_RE = re.compile(r'\b(ncert|cbse|icse|isc|samacheer|state board|syllabus|textbook|text book|'
+                       r'class\s*(?:[1-9]|1[0-2]|i{1,3}|iv|v|vi{1,3}|ix|x|xi{1,2})(?:th|st|nd|rd)?|'
+                       r'(?:[1-9]|1[0-2])(?:th|st|nd|rd)\s*(?:std|standard|class|grade)|grade\s*\d{1,2}|'
+                       r'chapter\s*\d+|ch\s*\d+|lesson\s*\d+|unit\s*\d+)\b', re.I)
+
+def academic_session() -> str:
+    n = _now()
+    y = n.year if n.month >= 4 else n.year - 1          # Indian school year starts in April
+    return f"{y}-{str(y + 1)[2:]}"
+
+def curriculum_query(q: str) -> str:
+    base = re.sub(r'\b(please|can you|could you|explain|tell me|give me|make|create|prepare|a|an|the|quiz+e?s?|'
+                  r'mcqs?|notes?|about|on|for|me)\b', ' ', q, flags=re.I)
+    base = re.sub(r'\s+', ' ', base).strip()[:120]
+    board = "" if re.search(r'\b(cbse|icse|isc|samacheer|state board)\b', q, re.I) else "NCERT "
+    return f"{board}{base} latest textbook {academic_session()} chapters"
+
+
 # ── MASTER SEARCH (all sources in parallel + 5-minute cache) ──────────
 _search_cache: dict[tuple, tuple[float, list]] = {}
 NEWSY_RE = re.compile(r'\b(news|latest|happened|breaking|headlines?|election|war|attack|launch|announced|'
@@ -801,13 +987,17 @@ NEWSY_RE = re.compile(r'\b(news|latest|happened|breaking|headlines?|election|war
 def run_search(q: str, domains: list[str] | None = None) -> list[dict]:
     key = (q.lower().strip(), tuple(domains or []))
     hit = _search_cache.get(key)
-    if hit and time.time() - hit[0] < 300:
+    ttl = 86400 if CURRIC_RE.search(q) else 900 if NEWSY_RE.search(q) else 300   # textbooks rarely change
+    if hit and time.time() - hit[0] < ttl:
         print("[search] cache hit"); return hit[1]
 
     special_fns = [search_crypto, search_metals, search_forex, search_fuel, search_weather, search_country]
     futs = {EXEC.submit(fn, q): fn.__name__ for fn in special_fns}
     futs[EXEC.submit(search_news, q, domains)] = "search_news"
     futs[EXEC.submit(search_wikipedia, q)] = "search_wikipedia"
+    curric = bool(CURRIC_RE.search(q))
+    if curric or not NEWSY_RE.search(q):
+        futs[EXEC.submit(search_web, q, curric)] = "search_web"
     got: dict[str, dict] = {}
     try:
         for f in as_completed(futs, timeout=12):
@@ -820,25 +1010,27 @@ def run_search(q: str, domains: list[str] | None = None) -> list[dict]:
         print("[search] some sources timed out")
 
     results = [got[fn.__name__] for fn in special_fns if fn.__name__ in got]
+    if "search_web" in got and (curric or not results):
+        results.insert(0 if curric else len(results), got["search_web"])
     if "search_news" in got and (not results or NEWSY_RE.search(q)):
         results.append(got["search_news"])
-    if "search_wikipedia" in got and not results:
+    if "search_wikipedia" in got and (not results or (curric and len(results) < 2)):
         results.append(got["search_wikipedia"])
     if not results and "search_news" in got:
         results.append(got["search_news"])
     print(f"[search] {len(results)} source(s): {[r['source'] for r in results]}")
     _search_cache[key] = (time.time(), results)
-    if len(_search_cache) > 200:
+    if len(_search_cache) > 400:
         for k in sorted(_search_cache, key=lambda k: _search_cache[k][0])[:100]: _search_cache.pop(k, None)
     return results
 
-def build_context(q: str, results: list[dict]) -> str:
+def build_context(q: str, results: list[dict], cap: int = 3500) -> str:
     if not results:
         return (f"[SEARCH — {now_str()}] Query: {q}\nNo live data found. Tell the user you searched but found "
                 f"nothing reliable; do not invent figures. Do NOT say 'I don't have real-time access'.")
     out = [f"=== LIVE DATA (fetched {now_str()}) — query: {q} ==="]
     for i, r in enumerate(results, 1):
-        out += [f"--- SOURCE {i}: {r['source']} — {r['title']} ---", r["content"][:3500], ""]
+        out += [f"--- SOURCE {i}: {r['source']} — {r['title']} ---", r["content"][:cap], ""]
     out += ["=== END LIVE DATA ===",
             "Use these exact figures. Put the key number/fact in your first sentence. "
             "For news use one bullet per story with the outlet and date. Never invent sources."]
@@ -855,33 +1047,144 @@ def sources_from(results: list[dict]) -> list[dict]:
 # ─────────────────────────────────────────────────────────────────────
 #  SYSTEM PROMPT — Zippy knows everything it can do
 # ─────────────────────────────────────────────────────────────────────
-def make_system(ctx: str = "") -> str:
-    base = f"""TODAY: {today_str()} | TIME: {now_str()} | YEAR: {current_year()}. Use this date; never assume another year.
+BS = "\\"   # a backslash, for LaTeX examples inside f-strings
+STUDY_RE = re.compile(r'\b(explain|notes?|study|revise|revision|summar(y|ise|ize)|chapter|lesson|topic|teach|learn|'
+                      r'understand|concept|definition|define|what (is|are)|how (does|do)|why (does|do|is)|ncert|cbse|'
+                      r'class\s*\d+|exam|important questions|formula|derive|derivation|difference between)\b', re.I)
 
-You are Zippy, a smart AI assistant made by Arul Vethathiri (Class 11 student, {current_year()}).
+STUDY_FORMAT = """
+## STUDY ANSWER FORMAT (this is a study question)
+- Open with a 1-2 sentence plain summary.
+- Use ## headings for sections, short paragraphs, numbered steps for processes, tables for comparisons.
+- HIGHLIGHT sparingly with ==double equals== — ONLY the few things a student must remember for the exam
+  (a key term, a definition's core phrase, a formula, a date or value). At most ONE highlight per section and
+  SIX in the whole answer. Never highlight whole sentences, headings or ordinary words. If nothing is important, highlight nothing.
+- Callouts, at most 3 per answer, each on its own lines:
+  > [!KEY] the one core idea          > [!TIP] a memory trick or shortcut
+  > [!EXAM] what is often asked       > [!WARNING] a common mistake
+- Formulas on their own line. Units always shown.
+- Finish with "## Quick recap" — 3 to 5 short bullets.
+"""
 
-## WHAT YOU CAN DO (all built into the Zippy app)
-- Chat, explain, code, maths, writing, translation in many languages.
-- Search the web for live news, prices, weather, scores (the app fetches it for you).
-- SEE images the user attaches: describe photos, read handwriting/text, solve problems in pictures.
-- GENERATE images: the app's free image engine draws them. If asked for an image, never say you can't.
-- Make interactive QUIZZES with animations: the app builds them when the user asks for a quiz.
-Never say "I'm text-only" or "I can't see/generate images".
+SOLVE_RE = re.compile(r'\b(solve|solution|find the|find x|calculate|evaluate|simplify|prove|show that|derive|integrate|'
+                      r'differentiate|factori[sz]e|work out|answer this|this question|this problem|numericals?|'
+                      r'step by step)\b|\d\s*[-+*/×÷^=]\s*\d|\b[a-z]\s*\^\s*\d|\bx\s*=|=\s*\?'
+                      r'|\b(find|determine|compute|what is|how (much|many|long|far|fast|high))\b(?=.*\d)', re.I)
+PRACTICE_RE = re.compile(r'\b(similar (question|problem|sum)|practice (question|problem)|another (question|problem|sum) like|'
+                         r'one more like (this|that))\b', re.I)
+CODEY_RE = re.compile(r'\b(code|program|script|function|html|css|javascript|python|java|c\+\+|app|website|game|'
+                      r'algorithm|sql|api)\b', re.I)
 
-## STYLE
-- Smart, calm, friendly — like a knowledgeable friend. Greetings: one short sentence.
-- Answer exactly what was asked. Numbers/prices go in the first sentence.
-- Simple questions: 1–3 sentences. News: bullet points, one per story.
-- Code: complete, runnable, one file, with brief comments.
-- Maths: show steps.
-- Never use: "Certainly!", "Great question!", "As an AI", "I'd be happy to", "I don't have real-time access".
-- Follow the user's language, tone, length and emoji preferences given in their message.
+STEPS_FORMAT = """
+## STEP-BY-STEP SOLUTION FORMAT (the user wants a problem solved)
+- Start with a short "**Given:**" and "**To find:**" (one line each).
+- Then one heading per step: "### Step 1: <short title>", "### Step 2: <short title>" … — one idea per step,
+  3 to 8 steps, each short, maths in LaTeX, units shown.
+- Finish with "### Final answer" and the answer in bold and highlighted, e.g. ==**v = 20 m/s**==.
+"""
+PRACTICE_FORMAT = """
+## PRACTICE QUESTION FORMAT
+Write ONE new practice question of the same type and difficulty (new numbers/context) so the student can try it.
+Then put the complete worked solution inside ONE callout, every line starting with ">":
+> [!ANSWER]
+> ### Step 1: ...
+> ...
+> **Final answer:** ...
+"""
 
-## FUEL PRICES
-No live API exists for Indian petrol/diesel. Never invent a per-litre price; point to iocl.com."""
-    if not ctx:
-        return base
-    return base + f"\n\n## LIVE DATA — USE IT\n{ctx}\n\nCite naturally, e.g. \"According to Reuters…\"."
+FUEL_RE = re.compile(r'\b(petrol|diesel|fuel|cng|lpg)\b', re.I)
+MATHY_RE = re.compile(r'[=^√∫∑π]|\d\s*[-+*/×÷]\s*\d|\b(equation|formula|solve|calculate|derive|integral|algebra|'
+                      r'geometry|physics|chemistry|reaction|maths?|trigonometry|probability)\b', re.I)
+
+def make_system(ctx: str = "", study: bool = False, curric: bool = False, rules: str = "", memory: str = "",
+                q: str = "") -> str:
+    """Short on purpose: every character here is sent with every request."""
+    base = (f"Today: {today_str()}, {now_str()}. You are Zippy, an AI assistant made by Arul Vethathiri (Class 11 student).\n"
+            "The Zippy app can search the web, see photos, generate images and make interactive quizzes/flashcards — "
+            "never say you can't do these.\n"
+            "Style: friendly and direct; answer exactly what was asked; key number/fact first; simple questions in 1-3 "
+            "sentences; news as bullets; no filler (\"Certainly\", \"Great question\", \"As an AI\").\n"
+            "Code only when asked: complete, one file.")
+    if not q or MATHY_RE.search(q) or study:
+        base += f"\nMaths in LaTeX ($..$ inline, $$..$$ display, chemistry ${BS}ce{{..}}$); prices stay plain text."
+    if rules:
+        base += "\n" + rules
+    if FUEL_RE.search(q or ""):
+        base += "\nNo live API exists for Indian fuel prices: never invent a per-litre price; point to iocl.com."
+    if study:
+        base += STUDY_FORMAT
+    if curric:
+        base += (f"\n## SCHOOL BOOKS\nSession {academic_session()}. NCERT is replacing books class by class. Follow the "
+                 f"NEWEST book in the LIVE DATA (its name, chapter numbers and titles), never an old list from memory; "
+                 f"if not confirmed, say which edition you follow and suggest ncert.nic.in.\n")
+    if memory:
+        base += f"\n## Earlier in this chat (summary)\n{memory}\n"
+    if ctx:
+        base += f"\n## LIVE DATA — use it, cite sources naturally\n{ctx}\n"
+    return base
+
+# ── The user's app settings arrive as a small dict instead of a long instruction block ──
+TONES = {"friendly": "warm", "casual": "casual", "formal": "formal", "concise": "very concise", "technical": "technical"}
+LENS = {"short": "2-3 sentences unless more is essential", "standard": "complete but compact",
+        "detailed": "thorough, with examples", "full": "comprehensive"}
+
+def client_rules(p: dict) -> str:
+    if not p: return ""
+    out = [str(p.get("lang_rule") or "").strip()]
+    out.append(f"Tone: {TONES.get(p.get('tone'), 'warm')}. Length: {LENS.get(p.get('len'), LENS['standard'])}.")
+    if p.get("emoji") is False: out.append("No emojis.")
+    if p.get("tables"): out.append("Use tables for comparisons.")
+    if p.get("fmtNum"): out.append("Indian number format (1,00,000).")
+    if p.get("followUp"): out.append("End with 2 short follow-up question ideas.")
+    return " ".join(x for x in out if x)
+
+def reply_budget(p: dict, saver: str, study: bool, solve: bool, codey: bool) -> int:
+    if codey: return 4000
+    base = {"short": 600, "standard": 1300, "detailed": 2200, "full": 2800}.get((p or {}).get("len"), 1300)
+    if study or solve: base = max(base, 1800)
+    if saver == "quality": base = int(base * 1.5)
+    return base
+
+# ── Chat history: nothing for standalone questions; last exchange + a free summary for follow-ups ──
+FOLLOW_START_RE = re.compile(r'^\s*(and|but|so|then|also|why|how about|what about|ok|okay|yes|no|more|continue|again|'
+                             r'what if|explain more|tell me more|go on|elaborate|simpler|shorter|longer|translate)\b', re.I)
+
+def is_followup(q: str) -> bool:
+    return bool(FOLLOWUP_RE.search(q) or FOLLOW_START_RE.search(q) or len(q.split()) <= 3)
+
+def _gist(text: str, n: int) -> str:
+    t = re.sub(r'```[\s\S]*?```', ' [code] ', str(text))
+    t = re.sub(r'\[I (made|generated)[^\]]*\]', lambda m: m.group(0)[:120], t)
+    t = re.sub(r'[#*_>`|=]+', ' ', t)
+    t = re.sub(r'\s+', ' ', t).strip()
+    first = re.split(r'(?<=[.!?।])\s', t, 1)[0]
+    return (first if len(first) <= n else first[:n].rsplit(' ', 1)[0] + "…")
+
+def history_digest(items: list) -> str:
+    lines = []
+    for h in items:
+        if h["role"] == "user": lines.append("• Asked: " + _gist(h["content"], 110))
+        else: lines.append("  Zippy: " + _gist(h["content"], 140))
+    return "\n".join(lines)[-900:]
+
+def smart_history(hist: list, q: str, saver: str) -> tuple[list, str]:
+    """Returns (recent messages to send, short summary of older ones). Costs no AI calls."""
+    hist = [h for h in (hist or []) if isinstance(h, dict) and h.get("role") in ("user", "assistant") and h.get("content")]
+    if not hist: return [], ""
+    follow = is_followup(q)
+    if saver == "quality":
+        recent, older = hist[-6:], hist[-14:-6]
+    elif not follow:
+        return [], ("" if saver == "max" else history_digest(hist[-6:]))
+    else:
+        recent, older = hist[-2:], hist[-10:-2]
+    lu, la = (300, 900) if saver == "max" else (500, 1400)
+    out = []
+    for h in recent:
+        c = re.sub(r'\s+', ' ', str(h["content"])).strip()
+        lim = lu if h["role"] == "user" else la
+        out.append({"role": h["role"], "content": c if len(c) <= lim else c[:lim] + " …"})
+    return out, history_digest(older)
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -914,16 +1217,14 @@ def _img_parts(images: list) -> list[tuple[str, str]]:
         if len(data) > 100: out.append((data, mime))
     return out
 
-def run_vision(user_text: str, images: list, history: list) -> str | None:
+def run_vision(user_text: str, images: list, history: list, extra: str = "") -> str | None:
     imgs = _img_parts(images)
     if not imgs: return None
-    system = make_system() + VISION_RULES
+    system = make_system() + VISION_RULES + extra
     content = [{"type": "text", "text": user_text}] + \
               [{"type": "image_url", "image_url": {"url": f"data:{m};base64,{d}"}} for d, m in imgs]
     msgs = [{"role": "system", "content": system}]
-    for h in history[-6:]:
-        if isinstance(h, dict) and h.get("role") in ("user", "assistant") and h.get("content"):
-            msgs.append({"role": h["role"], "content": str(h["content"])[:1200]})
+    msgs += slim_history(history, 4)
     msgs.append({"role": "user", "content": content})
     try:
         reply, _ = llm_patient(msgs, "vision", max_tokens=2000, temperature=0.3, max_wait=25)
@@ -1013,8 +1314,12 @@ def run_ocr(b64: str, mime: str, language: str = "") -> tuple[str, str]:
 # ─────────────────────────────────────────────────────────────────────
 #  QUIZ — structured JSON the app turns into an animated quiz
 # ─────────────────────────────────────────────────────────────────────
-QUIZ_RE = re.compile(r'\b(quiz(zes)?|mcqs?|multiple[- ]choice|quiz me|test me|practice questions|trivia|'
-                     r'objective questions)\b', re.I)
+QUIZ_RE = re.compile(r'\b(q+u+i+z+e?s?|quizz?es|qiuz+|quize+|mcqs?|multiple[- ]choice|objective(\s+type)?\s+questions?|'
+                     r'trivia|quiz me|test me|test my|test on|test for|practice (questions|test|paper)|mock test|'
+                     r'question paper|ask me (some |a few |\d+ )?questions|one[- ]word questions|true or false)\b'
+                     r'|வினாடி|வினா|க்விஸ்|क्विज़?|प्रश्नोत्तरी|ప్రశ్నోత్తరి|ക്വിസ്', re.I)
+QUIZ_NOT_RE = re.compile(r'\b(unit test|pytest|jest|test cases?|code|coding|program|function|script|html|css|javascript|'
+                         r'python|java|c\+\+|react|app|website|api|speed test|blood test|covid test|typing test)\b', re.I)
 
 def _parse_json(raw: str):
     raw = re.sub(r"```(?:json)?|```", "", raw)
@@ -1024,6 +1329,32 @@ def _parse_json(raw: str):
     except Exception:
         try: return json.loads(re.sub(r',\s*([}\]])', r'\1', raw[a:b + 1]))
         except Exception: return None
+
+FLASH_RE = re.compile(r'\b(flash ?cards?|revision cards?|memory cards?|cue cards?)\b', re.I)
+
+def make_flashcards(query: str, language: str, extra: str = "") -> dict | None:
+    m = re.search(r'\b(\d{1,2})\s*(?:flash ?cards?|cards?)\b', query, re.I)
+    n = max(4, min(30, int(m.group(1)))) if m else 10
+    system = (f"You write excellent study flashcards. Today is {today_str()}.\n"
+              "Return ONLY valid JSON, no markdown:\n"
+              '{"title": "short deck title", "cards": [{"front": "question or term", "back": "answer (1-3 short lines)"}]}\n'
+              f"Rules: exactly {n} cards; one fact per card; fronts are clear questions or key terms; backs are short, "
+              f"accurate and exam-ready; cover the most important points first; maths in LaTeX ($...$); "
+              f"write everything in {language or 'English'}.")
+    user = query + (f"\n\nBase the cards on this material:\n{extra[:4500]}" if extra else "")
+    for attempt in range(2):
+        try:
+            raw, _ = llm_patient([{"role": "system", "content": system}, {"role": "user", "content": user}],
+                                 "chat", max_tokens=min(2500, n * 90 + 250), temperature=0.4)
+        except Exception as e:
+            print(f"[cards] {e}"); return None
+        d = _parse_json(raw) or {}
+        cards = [{"front": str(c.get("front", "")).strip(), "back": str(c.get("back", "")).strip()}
+                 for c in d.get("cards", []) if isinstance(c, dict) and c.get("front") and c.get("back")]
+        if len(cards) >= min(3, n):
+            return {"title": str(d.get("title") or "Flashcards").strip()[:80], "cards": cards[:n]}
+        print(f"[cards] bad JSON (attempt {attempt + 1})")
+    return None
 
 def make_quiz(query: str, language: str, extra: str = "") -> dict | None:
     m = re.search(r'\b(\d{1,2})\s*(?:questions?|qs?|mcqs?)\b', query, re.I)
@@ -1035,11 +1366,11 @@ def make_quiz(query: str, language: str, extra: str = "") -> dict | None:
               f"Rules: exactly {n} questions; 4 options each; exactly one correct; 'answer' is the 0-based index of "
               f"the correct option; plausible distractors; no 'all of the above'; facts must be accurate; "
               f"difficulty as requested (default: mixed easy→hard); write everything in {language or 'English'}.")
-    user = query + (f"\n\nBase the quiz on this material:\n{extra[:7000]}" if extra else "")
+    user = query + (f"\n\nBase the quiz on this material:\n{extra[:4500]}" if extra else "")
     for attempt in range(2):
         try:
             raw, _ = llm_patient([{"role": "system", "content": system}, {"role": "user", "content": user}],
-                                 "chat", max_tokens=3000, temperature=0.5)
+                                 "chat", max_tokens=min(3000, n * 140 + 300), temperature=0.5)
         except Exception as e:
             print(f"[quiz] {e}"); return None
         d = _parse_json(raw)
@@ -1090,7 +1421,18 @@ def wants_image(q: str, history: list) -> tuple[bool, str]:
         return True, ""
     return False, ""
 
+_imgprompt_cache: dict = {}
+
 def write_image_prompt(q: str, prev: str = "") -> str | None:
+    k = (q.strip().lower(), prev)
+    if k in _imgprompt_cache: return _imgprompt_cache[k]
+    out = _write_image_prompt(q, prev)
+    if out:
+        _imgprompt_cache[k] = out
+        if len(_imgprompt_cache) > 200: _imgprompt_cache.pop(next(iter(_imgprompt_cache)))
+    return out
+
+def _write_image_prompt(q: str, prev: str = "") -> str | None:
     system = ("You convert a user's request into ONE prompt for a text-to-image model (FLUX / SDXL).\n"
               "Write 40-90 English words: subject, action, setting, art style or photo style, lighting, colours, "
               "composition, camera/lens if photographic, quality words (highly detailed, sharp focus). "
@@ -1412,6 +1754,9 @@ class ChatRequest(BaseModel):
     search: bool | None = None        # hint from the app
     domains: list[str] = []           # trusted news domains
     mode: str | None = None           # "raw" = plain completion (chat titles)
+    nocache: bool = False             # Retry button → always make a fresh answer
+    prefs: dict = {}                  # app settings (tone, length, language rule…) — replaces a long instruction block
+    saver: str = "max"                # quota saver: "max" | "balanced" | "quality"
 
 class OcrRequest(BaseModel):
     image: str                        # base64 (or data URL), keep under ~1 MB
@@ -1423,6 +1768,29 @@ class ImageRequest(BaseModel):
     width: int = 1024
     height: int = 1024
 
+
+def slim_history(hist: list, turns: int = 6) -> list:
+    """Old messages cost tokens on every request: keep the last few, shortened."""
+    out = []
+    for h in (hist or [])[-turns:]:
+        if not (isinstance(h, dict) and h.get("role") in ("user", "assistant") and h.get("content")): continue
+        c = re.sub(r'\s+', ' ', str(h["content"])).strip()
+        lim = 500 if h["role"] == "user" else 700
+        out.append({"role": h["role"], "content": c if len(c) <= lim else c[:lim] + " …"})
+    return out
+
+# ── Saved answers: the same standalone question is answered once and reused (no AI quota) ──
+ANSWER_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
+FOLLOWUP_RE = re.compile(r'\b(it|its|this|that|these|those|he|she|they|him|her|them|his|their|above|previous|again|'
+                         r'more|continue|same|also|else|another|next|last|earlier|before|why not|really)\b', re.I)
+PREF_LINE_RE = re.compile(r'^(Reply .*|Respond .*|Keep responses.*|Provide complete.*|Be thorough.*|Be extremely concise.*|'
+                          r'Be comprehensive.*|Do not use emojis\.|Use Indian number formatting.*|After answering, suggest.*)$', re.M)
+
+def answer_key(q: str, req) -> tuple | None:
+    if req.nocache or req.images or "ATTACHED FILE CONTENT" in req.message: return None
+    if len(q.split()) < 3 or FOLLOWUP_RE.search(q): return None          # depends on the conversation
+    prefs = json.dumps(req.prefs, sort_keys=True) if req.prefs else "|".join(PREF_LINE_RE.findall(req.message))
+    return (re.sub(r'[\W_]+', ' ', q.lower()).strip(), (req.language or "").lower(), prefs, req.saver)
 
 def _out(reply="", thinking="", sources=None, **extra):
     d = {"reply": reply, "thinking": thinking, "searched": bool(sources), "sources": sources or []}
@@ -1452,12 +1820,133 @@ def root():
             "image_engines": {"cloudflare": bool(CF_ACC and os.environ.get("CF_API_TOKEN")),
                               "huggingface_inference": bool(os.environ.get("HF_TOKEN")),
                               "huggingface_spaces": len(HF_SPACES), "ai_horde": True,
-                              "pollinations": _on("ALLOW_POLLINATIONS")}}
+                              "pollinations": _on("ALLOW_POLLINATIONS")},
+            "natural_voice": edge_tts is not None}
+
+@app.get("/stats")
+def stats():
+    """How much AI quota was used today, how much was saved, and what each provider says is left."""
+    left = {}
+    for (pn, ki, mid), d in LIMITS.items():
+        if time.time() - d["ts"] > 3 * 3600: continue
+        left.setdefault(pn, {})[mid if ki == 0 else f"{mid} (key {ki + 1})"] = {
+            "requests_left_today": d["req_left"], "daily_limit": d["req_limit"], "tokens_left_this_minute": d["tok_left"]}
+    return {"usage_today": USAGE, "limits": left,
+            "saved_answers_in_memory": len(ANSWER_CACHE), "topic_lookups_in_memory": len(_search_cache)}
 
 @app.get("/ping")
 def ping():
     return {"ok": True}
 
+
+
+# ─────────────────────────────────────────────────────────────────────
+#  NATURAL VOICE — free Microsoft neural voices (edge-tts, no key).
+#  Made on the server, so every phone and computer hears the same voice.
+# ─────────────────────────────────────────────────────────────────────
+try:
+    import edge_tts
+except Exception:
+    edge_tts = None
+    print("[tts] edge-tts not installed — add `edge-tts` to requirements.txt for natural voices")
+
+#              male voice                         female voice
+TTS_VOICES = {
+    "en-GB": ("en-GB-RyanNeural",                 "en-GB-SoniaNeural"),
+    "en-US": ("en-US-AndrewMultilingualNeural",   "en-US-AvaMultilingualNeural"),
+    "en-IN": ("en-IN-PrabhatNeural",              "en-IN-NeerjaExpressiveNeural"),
+    "en-AU": ("en-AU-WilliamNeural",              "en-AU-NatashaNeural"),
+    "en-IE": ("en-IE-ConnorNeural",               "en-IE-EmilyNeural"),
+    "ta":    ("ta-IN-ValluvarNeural",             "ta-IN-PallaviNeural"),
+    "hi":    ("hi-IN-MadhurNeural",               "hi-IN-SwaraNeural"),
+    "te":    ("te-IN-MohanNeural",                "te-IN-ShrutiNeural"),
+    "kn":    ("kn-IN-GaganNeural",                "kn-IN-SapnaNeural"),
+    "ml":    ("ml-IN-MidhunNeural",               "ml-IN-SobhanaNeural"),
+    "bn":    ("bn-IN-BashkarNeural",              "bn-IN-TanishaaNeural"),
+    "mr":    ("mr-IN-ManoharNeural",              "mr-IN-AarohiNeural"),
+    "gu":    ("gu-IN-NiranjanNeural",             "gu-IN-DhwaniNeural"),
+    "pa":    ("pa-IN-OjasNeural",                 "pa-IN-VaaniNeural"),
+    "ar":    ("ar-SA-HamedNeural",                "ar-SA-ZariyahNeural"),
+    "fr":    ("fr-FR-RemyMultilingualNeural",     "fr-FR-VivienneMultilingualNeural"),
+    "de":    ("de-DE-FlorianMultilingualNeural",  "de-DE-SeraphinaMultilingualNeural"),
+    "es":    ("es-ES-AlvaroNeural",               "es-ES-ElviraNeural"),
+    "pt":    ("pt-PT-DuarteNeural",               "pt-PT-RaquelNeural"),
+    "it":    ("it-IT-GiuseppeMultilingualNeural", "it-IT-ElsaNeural"),
+    "ru":    ("ru-RU-DmitryNeural",               "ru-RU-SvetlanaNeural"),
+    "ja":    ("ja-JP-KeitaNeural",                "ja-JP-NanamiNeural"),
+    "zh":    ("zh-CN-YunxiNeural",                "zh-CN-XiaoxiaoNeural"),
+    "ko":    ("ko-KR-InJoonNeural",               "ko-KR-SunHiNeural"),
+    "el":    ("el-GR-NestorasNeural",             "el-GR-AthinaNeural"),
+    "tr":    ("tr-TR-AhmetNeural",                "tr-TR-EmelNeural"),
+}
+_tts_voices: list | None = None
+_tts_cache: "OrderedDict[tuple, bytes]" = OrderedDict()
+
+async def _voice_catalog() -> list:
+    global _tts_voices
+    if _tts_voices is None:
+        try:
+            _tts_voices = await asyncio.wait_for(edge_tts.list_voices(), 15)
+            print(f"[tts] {len(_tts_voices)} voices available")
+        except Exception as e:
+            print(f"[tts] voice list: {e}"); return []
+    return _tts_voices
+
+async def pick_voice(lang: str, gender: str) -> str:
+    lang = lang or "en-GB"
+    pair = TTS_VOICES.get(lang) or TTS_VOICES.get(lang.split("-")[0]) or TTS_VOICES["en-GB"]
+    want = pair[1] if gender == "female" else pair[0]
+    cat = await _voice_catalog()
+    if not cat or any(v.get("ShortName") == want for v in cat): return want
+    # the preferred voice was retired → best other voice for this language + gender
+    loc = [v for v in cat if v.get("Locale", "").lower() == lang.lower()] or \
+          [v for v in cat if v.get("Locale", "").split("-")[0].lower() == lang.split("-")[0].lower()]
+    g = [v for v in loc if v.get("Gender", "").lower() == gender] or loc
+    g.sort(key=lambda v: 0 if re.search(r'Multilingual|Expressive', v["ShortName"]) else 1)
+    return g[0]["ShortName"] if g else want
+
+def speech_text(t: str) -> str:
+    t = re.sub(r'```[\s\S]*?```', ' (code shown on screen) ', t or "")
+    t = re.sub(r'\$\$?([^$]+)\$\$?', lambda m: re.sub(r'\\[a-z]+|[{}\\_^]', ' ', m.group(1)), t)
+    t = re.sub(r'https?://\S+', ' ', t)
+    t = re.sub(r'\[!\w+\]|==|[*#`>|~_]', ' ', t)
+    t = re.sub(r'[\U0001F300-\U0001FAFF☀-➿]', ' ', t)
+    return re.sub(r'\s+', ' ', t).strip()
+
+class TTSRequest(BaseModel):
+    text: str
+    lang: str = "en-GB"
+    gender: str = "male"
+    rate: float = 1.0
+    pitch: float = 1.0
+
+@app.post("/tts")
+async def tts(req: TTSRequest):
+    text = speech_text(req.text)[:1800]
+    if not text or edge_tts is None:
+        return Response(status_code=503)
+    voice = await pick_voice(req.lang, "female" if req.gender == "female" else "male")
+    rate = f"{round((max(0.5, min(2.0, req.rate)) - 1) * 100):+d}%"
+    pitch = f"{round((max(0.5, min(2.0, req.pitch)) - 1) * 40):+d}Hz"
+    key = (text, voice, rate, pitch)
+    audio = _tts_cache.get(key)
+    if audio is None:
+        try:
+            async def synth() -> bytes:
+                buf = bytearray()
+                async for chunk in edge_tts.Communicate(text, voice, rate=rate, pitch=pitch).stream():
+                    if chunk.get("type") == "audio": buf.extend(chunk["data"])
+                return bytes(buf)
+            audio = await asyncio.wait_for(synth(), 30)
+            if len(audio) < 400: raise RuntimeError("empty audio")
+        except Exception as e:
+            print(f"[tts] {voice}: {type(e).__name__}: {e}")
+            return Response(status_code=503)
+        _tts_cache[key] = audio
+        while len(_tts_cache) > 120: _tts_cache.popitem(last=False)
+    else:
+        _tts_cache.move_to_end(key)
+    return Response(audio, media_type="audio/mpeg", headers={"X-Voice": voice, "Cache-Control": "public, max-age=86400"})
 
 @app.post("/ocr")
 def ocr(req: OcrRequest):
@@ -1502,15 +1991,22 @@ def chat(req: ChatRequest):
     q = (req.query or _extract_query(req.message)).strip()
     q = re.sub(r'^(mm+|um+|uh+|hmm+|hm+|err+|ah+|oh+)\s+', '', q, flags=re.I).strip()
     lang = (req.language or "English").strip()
-    history = [h for h in req.history[-20:] if isinstance(h, dict) and h.get("role") and h.get("content")]
+    saver = req.saver if req.saver in ("max", "balanced", "quality") else "max"
+    rules = client_rules(req.prefs)
+    recent, memory = smart_history(req.history, q, saver)
+    history = recent
+    lang_tail = f"\n\n[{req.prefs.get('lang_rule')}]" if req.prefs.get("lang_rule") and lang.lower() != "english" else ""
     if not q and not req.images:
         return _out("Didn't catch that — say again? 😊")
 
     # ── 1. Images attached → look at them ──
+    solve = bool(SOLVE_RE.search(q)) and not CODEY_RE.search(q)
+    practice = bool(PRACTICE_RE.search(q))
     if req.images:
-        reply = run_vision(req.message, req.images, history)
+        reply = run_vision(req.message + lang_tail, req.images, history, (STEPS_FORMAT if solve else "") +
+                           ("\n" + rules if rules else ""))
         if reply:
-            return _out(reply, "Looked at your image(s).")
+            return _out(reply, "Looked at your image(s).", steps=solve and "### Step" in reply)
         # Vision models busy → read the text in the photo with dedicated OCR, then answer from it.
         notes = []
         for i, (b64, mime) in enumerate(_img_parts(req.images)):
@@ -1523,12 +2019,12 @@ def chat(req: ChatRequest):
                    "with OCR:]\n\n" + "\n\n".join(notes) + "\n\nAnswer using this text, quoting it exactly when "
                    "asked to read it. If the user asks about visual details other than text, say briefly that only "
                    "the text could be read this time.")
-            msgs = [{"role": "system", "content": make_system()}] + \
-                   [{"role": h["role"], "content": str(h["content"])[:1500]} for h in history] + \
+            msgs = [{"role": "system", "content": make_system(rules=rules, memory=memory, q=q) + (STEPS_FORMAT if solve else "")}] + \
+                   history + \
                    [{"role": "user", "content": msg}]
             try:
                 reply, _ = llm_patient(msgs, "chat", max_tokens=2000, temperature=0.3)
-                return _out(reply, "Read the text in your image with OCR.")
+                return _out(reply, "Read the text in your image with OCR.", steps=solve and "### Step" in reply)
             except RuntimeError:
                 pass
         return _out("", vision_failed=True, ocr_tried=True)
@@ -1542,38 +2038,83 @@ def chat(req: ChatRequest):
                         "different scene. 🎨")
         return _out("", "Prepared an image prompt.", image_prompt=prompt)
 
-    # ── 3. Quiz ──
-    if QUIZ_RE.search(q):
+    # ── 3. Flashcards / quiz (school topics use the newest textbook found online) ──
+    def school_material() -> tuple[str, list]:
         extra = req.message if "ATTACHED FILE CONTENT" in req.message else ""
+        srcs = []
+        if CURRIC_RE.search(q):
+            res = run_search(curriculum_query(q), None)
+            if res:
+                extra = (extra + "\n\n" if extra else "") + build_context(q, res) + \
+                        "\nUse the NEWEST textbook chapter shown above for this session."
+                srcs = sources_from(res)
+        return extra, srcs
+
+    if FLASH_RE.search(q) and not CODEY_RE.search(q):
+        extra, fsrc = school_material()
+        deck = make_flashcards(q, lang, extra)
+        if deck:
+            return _out("", f"Made {len(deck['cards'])} flashcards.", fsrc, flashcards=deck)
+
+    quiz_wanted = bool(QUIZ_RE.search(q)) and not QUIZ_NOT_RE.search(q)
+    if quiz_wanted:
+        extra, qsources = school_material()
         quiz = make_quiz(q, lang, extra)
         if quiz:
-            return _out("", f"Built a {len(quiz['questions'])}-question quiz.", quiz=quiz)
-        # fall through to a normal answer if the quiz JSON failed
+            return _out("", f"Built a {len(quiz['questions'])}-question quiz.", qsources, quiz=quiz)
+        # quiz builder busy → answer with a plain-text quiz below (never code)
 
     # ── 4. Instant replies ──
     tl = re.sub(r'[^\w\s]', '', q.lower()).strip()
     if lang.lower() == "english":
-        if tl in IDENTITY: return _out(IDENTITY[tl])
-        if tl in SOCIAL:   return _out(SOCIAL[tl])
+        if tl in IDENTITY: count_saved(); return _out(IDENTITY[tl])
+        if tl in SOCIAL:   count_saved(); return _out(SOCIAL[tl])
 
     # ── 5. Search if needed ──
     think = decide_search(q, req.search)
+    curric = bool(CURRIC_RE.search(q))
+    akey = answer_key(q, req) if (not think.get("needs_search") or curric) and not quiz_wanted else None
+    hit = ANSWER_CACHE.get(akey) if akey else None
+    if hit and time.time() - hit[0] < 12 * 3600:
+        ANSWER_CACHE.move_to_end(akey)
+        print("[cache] saved answer reused"); count_saved()
+        return _out(hit[1]["reply"], "Answered from a saved copy — no AI quota used.", hit[1]["sources"],
+                    study=hit[1]["study"], steps=hit[1]["steps"], cached=True)
     reasoning = think.get("reasoning", "")
     ctx, sources = "", []
     if think.get("needs_search"):
         sq = (think.get("search_query") or "").strip() or q
         results = run_search(sq[:200], req.domains or None)
-        ctx = build_context(sq, results)
+        ctx = build_context(sq, results, {"max": 2500, "balanced": 3500}.get(saver, 5000))
         sources = sources_from(results)
 
     # ── 6. Answer ──
-    msgs = [{"role": "system", "content": make_system(ctx)}]
-    for h in history:
-        msgs.append({"role": h["role"], "content": str(h["content"])[:1500]})
-    msgs.append({"role": "user", "content": f"[Today is {today_str()}]\n\n{req.message}"})
-    codey = re.search(r'\b(code|program|script|function|html|css|javascript|python|java|c\+\+|app|website|game)\b', q, re.I)
+    study = bool(STUDY_RE.search(q)) or quiz_wanted
+    sysmsg = make_system(ctx, study=study and not quiz_wanted, curric=curric, rules=rules, memory=memory, q=q)
+    if quiz_wanted:
+        sysmsg += ("\n## QUIZ\nWrite the quiz as plain text: numbered questions, options A-D, then an 'Answers' "
+                   "section with one-line explanations. Do NOT write any code.\n")
+    if practice:
+        sysmsg += PRACTICE_FORMAT
+    elif solve and not quiz_wanted:
+        sysmsg += STEPS_FORMAT
+    msgs = [{"role": "system", "content": sysmsg}]
+    msgs += history
+    msgs.append({"role": "user", "content": req.message + lang_tail})
+    codey = CODEY_RE.search(q)
+    # Cheapest model that can do the job well: small fast models (much bigger free daily limits) for simple chat,
+    # the big model only for study, maths, code, school books, files and live data.
+    heavy = bool(codey or solve or practice or curric or quiz_wanted or ctx or len(q) > 220 or
+                 "ATTACHED FILE CONTENT" in req.message)
+    role = "chat" if saver == "quality" or heavy or (study and (saver == "balanced" or len(q) > 60)) else "fast"
     try:
-        reply, _ = llm_patient(msgs, "chat", max_tokens=4000 if codey else 2000, temperature=0.6)
-        return _out(reply, reasoning, sources)
+        reply, used = llm_patient(msgs, role, max_tokens=reply_budget(req.prefs, saver, study, solve, bool(codey)),
+                                  temperature=0.3 if solve else 0.5 if study else 0.6)
+        out = {"reply": reply, "sources": sources, "study": bool(study and not codey),
+               "steps": bool(solve and not practice and "### Step" in reply)}
+        if akey and not codey and len(reply) > 40:
+            ANSWER_CACHE[akey] = (time.time(), out)
+            while len(ANSWER_CACHE) > 300: ANSWER_CACHE.popitem(last=False)
+        return _out(reply, reasoning, sources, study=out["study"], steps=out["steps"])
     except RuntimeError as e:
         return _busy(e)
