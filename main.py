@@ -2548,6 +2548,53 @@ def auto_motion(q: str) -> dict | None:
             "surfaces": [{"id": "floor", "from": [-1, 0], "to": [round(reach, 2), 0], "mu": mu or 0}], "links": [], "forces": forces,
             "g": g, "duration": round(dur, 2), "components": False, "vectors": ["v", "F"] + (["f"] if mu else [])}
 
+def annotate_motion(sim: dict, query: str) -> None:
+    """One body slowing down on a level floor: mark where the asked-for speed is reached and where it stops (worked out
+    exactly), and keep v, x and the force on screen as live values."""
+    sy = sim.get("system") or {}
+    dyn = [b for b in sy.get("bodies", []) if not b.get("fixed")]
+    if len(dyn) != 1 or sy.get("links") or sy.get("gravity") == "mutual": return
+    b = dyn[0]; m, v0 = b.get("m", 1), abs(b.get("vx") or 0)
+    if v0 < 1e-6 or abs(b.get("vy") or 0) > 1e-6: return
+    fs = [f for f in sy.get("forces", []) if f.get("on") == b["id"]]
+    if any(abs(f.get("fx") or 0) + abs(f.get("fy") or 0) > 1e-9 for f in fs): return
+    k = sum(f.get("drag") or 0 for f in fs); k2 = sum(f.get("drag2") or 0 for f in fs)
+    surf = sy.get("surfaces", []); mus = {round(x.get("mu") or 0, 6) for x in surf}
+    if len(surf) > 1 and len(mus) > 1: mu = None                                    # friction zones: no single formula
+    else: mu = (surf[0].get("mu") or 0) if surf else 0
+    if any(abs(x["from"][1] - x["to"][1]) > 1e-6 for x in surf): return               # not level
+    g = sy.get("g", 9.8)
+    tgt = None
+    mt = re.search(r'(?:drops?|reduces?|reduced|falls?|decreases?|becomes?|comes? down|slows? down|reaches?)\s*(?:to|till|until)?\s*(\d+(?:\.\d+)?)\s*(?:m/s|ms-?1|m\s*s)', query, re.I)
+    if mt: tgt = float(mt.group(1))
+    elif re.search(r'\b(halved|half (its|of its|the)|to half)\b', query, re.I): tgt = v0 / 2
+    if tgt is not None and not (0 < tgt < v0): tgt = None
+    marks, unit = [], "m"
+    fmt = lambda v: f"{v:.3g}" if v < 100 else f"{v:.0f}"
+    if k and not k2 and not mu:
+        if tgt: marks.append({"x": m / k * (v0 - tgt), "label": f"v = {fmt(tgt)} m/s at x = {fmt(m / k * (v0 - tgt))} m", "short": f"v = {fmt(tgt)} m/s"})
+        marks.append({"x": m * v0 / k, "label": f"v → 0 as x → {fmt(m * v0 / k)} m", "short": f"v → 0 at {fmt(m * v0 / k)} m"})
+        t_need = (m / k) * math.log(v0 / tgt) if tgt else 3 * m / k
+    elif k2 and not k and not mu:
+        if tgt: marks.append({"x": m / k2 * math.log(v0 / tgt), "label": f"v = {fmt(tgt)} m/s at x = {fmt(m / k2 * math.log(v0 / tgt))} m", "short": f"v = {fmt(tgt)} m/s"})
+        t_need = m / k2 * (1 / tgt - 1 / v0) if tgt else 4 * m / (k2 * v0)
+    elif mu and not k and not k2:
+        if tgt: marks.append({"x": (v0 ** 2 - tgt ** 2) / (2 * mu * g), "label": f"v = {fmt(tgt)} m/s at x = {fmt((v0 ** 2 - tgt ** 2) / (2 * mu * g))} m", "short": f"v = {fmt(tgt)} m/s"})
+        marks.append({"x": v0 ** 2 / (2 * mu * g), "label": f"stops at x = {fmt(v0 ** 2 / (2 * mu * g))} m (t = {fmt(v0 / (mu * g))} s)", "short": f"stops at {fmt(v0 ** 2 / (2 * mu * g))} m"})
+        t_need = v0 / (mu * g)
+    else:
+        t_need = None
+    if marks:
+        sy["marks"] = [{**x, "x": round(x["x"], 4)} for x in marks]
+        far = max(x["x"] for x in marks)
+        for f_ in surf: f_["to"][0] = max(f_["to"][0], round(far * 1.4 + 1, 2)) if f_["to"][0] >= f_["from"][0] else f_["to"][0]
+    if t_need: sy["duration"] = round(min(12, max(sy.get("duration", 4), t_need + 1.2)), 2)
+    calc = [{"f": "v", "q": "v", "u": "m/s"}, {"f": "x", "q": "x", "u": "m"}]
+    rf = next((f for f in fs if f.get("drag") or f.get("drag2")), None)
+    if rf: calc.append({"f": (f"R = {rf['drag']:g}v" if rf.get("drag") else f"R = {rf['drag2']:g}v^2"), "q": "F_" + rf["id"], "u": "N"})
+    elif mu or any(x.get("mu") for x in surf): calc.append({"f": "f = \\mu mg", "q": "f", "u": "N"})
+    sim["autocalc"] = calc
+
 def make_scene(query: str, language: str, ctx: str = "", solution: str = "") -> dict | None:
     """A visual explanation; if the first attempt can't be used, one simpler attempt before giving up."""
     sc = _make_scene(query, language, ctx, solution)
@@ -2606,7 +2653,9 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
               "the page draws the rough part, slows down and shows the friction force f = μmg the moment the block enters it. "
               "Make floors long enough for the whole motion and set 'duration' to cover it (the stage fits the motion and the "
               "camera follows a block that travels far). System events for 'until': rough (enters a rough part), stop (comes to "
-              "rest), end. Live values for 'calc': v, a, x, t, f (of the first moving body), v_<id>, a_<id>, f_<id>, N_<id>, "
+              "rest), mark (passes a point the page marked: for one body slowing down on a level floor it marks where the asked "
+              "speed is reached and where it stops, worked out exactly — use {\"until\":\"mark\"} to stop there and explain), "
+              "end. Live values for 'calc': v, a, x, t, f (of the first moving body), v_<id>, a_<id>, f_<id>, N_<id>, "
               "T_<link>, F_<force id> (e.g. F_R for R = −8v).\n"
               "For 3D problems (rolling cones/discs on an axle about a point, precession, gyroscopes and spinning tops, rods or "
               "bodies rotating about a tilted axis, angular momentum vectors in 3D, orbits in 3D) use model 'space': "
@@ -2748,6 +2797,13 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
             pr = str((sd.get("params") or {}).get("process") or sd.get("process") or "isothermal").lower()
             prm["process"] = next((k for k in ("isothermal", "adiabatic", "isobaric", "isochoric", "carnot") if k[:5] in pr), "carnot" if "cycle" in pr else "isothermal")
         sim = {"model": sd["model"], "params": prm, "vectors": [v for v in (sd.get("vectors") or []) if v in spec[3]][:6]}
+    if sim and sim.get("model") in ("pendulum", "spring", "circular", "lens", "mirror") and not re.search(
+            {"pendulum": r'pendulum|\bbob\b', "spring": r'spring|harmonic|\bshm\b', "circular": r'circular|centripetal|revolv',
+             "lens": r'\blens', "mirror": r'mirror'}[sim["model"]], query, re.I) and auto_motion(query):
+        print(f"[scene] the AI drew a {sim['model']} for a different problem — using the motion described instead"); sim = None
+    if not sim and kind in ("sim", "board"):            # a single body moving with a speed-dependent force / friction: build it exactly
+        sysd = auto_motion(query)
+        if sysd: sim = {"model": "system", "system": sysd, "vectors": sysd["vectors"]}; kind = "sim"
     def step_of(st):
         o = {"say": str(st.get("say", "")).strip()[:400], "show": str(st.get("show", "")).strip()[:16]}
         a = st.get("sim")
@@ -2766,6 +2822,7 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
         elif sim and sim["model"] == "system" and isinstance(a, dict):
             act = {k: a[k] for k in ("do",) if a.get(k) in ("play", "slow", "pause", "reset")}
             if a.get("rate") is not None: act["rate"] = _num(a["rate"], .05, 3, 1)
+            if a.get("until") in ("mark", "rough", "stop", "end"): act["until"] = a["until"]
             if isinstance(a.get("vectors"), list): act["vectors"] = [v for v in a["vectors"] if isinstance(v, str) and SYS_VEC.match(v)][:12]
             if act: o["sim"] = act
         elif sim and isinstance(a, dict):
@@ -2868,13 +2925,6 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
                 if str(c.get("center")) in P: circ.append({"id": str(c.get("id") or "c")[:12], "center": str(c["center"]), "r": float(c["r"])})
             except Exception: continue
         if len(P) >= 2: out["geometry"] = {"points": P, "segments": segs, "angles": angs, "circles": circ}
-    if sim and sim.get("model") in ("pendulum", "spring", "circular", "lens", "mirror") and not re.search(
-            {"pendulum": r'pendulum|\bbob\b', "spring": r'spring|harmonic|\bshm\b', "circular": r'circular|centripetal|revolv',
-             "lens": r'\blens', "mirror": r'mirror'}[sim["model"]], query, re.I) and auto_motion(query):
-        print(f"[scene] the AI drew a {sim['model']} for a different problem — using the motion described instead"); sim = None
-    if not sim and kind in ("sim", "board"):            # a single body moving with a speed-dependent force / friction: build it exactly
-        sysd = auto_motion(query)
-        if sysd: sim = {"model": "system", "system": sysd, "vectors": sysd["vectors"]}; out["kind"] = "sim"
     if not sim and kind in ("sim", "board"):            # the question is about a moving system: show it anyway
         auto = next((m for m, rx in (("pendulum", r'pendulum|\bbob\b'), ("spring", r'\bspring|simple harmonic|\bshm\b'),
                                       ("projectile", r'projectile|thrown|launched|trajectory'), ("incline", r'inclined? plane|\bincline|block on (a|an|the) (slope|ramp)'),
@@ -2886,6 +2936,9 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
             if auto in ("lens", "mirror"):
                 sim["params"]["type"] = "concave" if re.search(r'concave', query, re.I) else "convex"
             out["kind"] = "sim"
+    if sim and sim.get("model") == "system":
+        try: annotate_motion(sim, query)
+        except Exception as e: print(f"[scene] marks: {e}")
     if sim:
         pl = (sd or {}).get("plots") if isinstance(sd, dict) else None
         if isinstance(pl, list):
