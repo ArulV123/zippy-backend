@@ -1079,8 +1079,9 @@ STUDY_FORMAT = """
   > [!KEY] the one core idea          > [!TIP] a memory trick or shortcut
   > [!EXAM] what is often asked       > [!WARNING] a common mistake
 - Formulas on their own line. Units always shown.
-- NEVER draw ASCII art, text pictures, "frames" or "animations" in code blocks — the app draws real diagrams and
-  animations itself; describe the motion in words instead.
+- NEVER draw ASCII art, text pictures, "frames" or "animations" in code blocks, and NEVER give programs (Python,
+  matplotlib, JavaScript…) to animate or plot — the app draws real diagrams and animations itself; describe the
+  motion in words instead.
 - Finish with "## Quick recap" — 3 to 5 short bullets.
 """
 
@@ -2028,11 +2029,18 @@ def answer_key(q: str, req) -> tuple | None:
 
 _ASCII_HEAD = re.compile(r'^#{1,6}[^\n]*\b(ascii|text[- ]?(art|animation|diagram)|animation)\b[^\n]*\n+(?=```)', re.I | re.M)
 _ASCII_BLOCK = re.compile(r'```(?:text|ascii|plaintext|txt|)\s*\n(?:(?!```)[\s\S])*?\bframe\s*\d+\b(?:(?!```)[\s\S])*?```\n?', re.I)
+_ANIM_CODE = re.compile(r'(?:^#{1,6}[^\n]*\n+)?(?:^[^\n#`][^\n]*\b(script|code|run it|save (the following|this))\b[^\n]*\n+)?'
+                        r'```[a-z0-9]*\s*\n(?:(?!```)[\s\S])*?\b(matplotlib|FuncAnimation|pygame|manim|vpython|turtle|p5\.js|'
+                        r'requestAnimationFrame|plt\.show|tkinter)\b(?:(?!```)[\s\S])*?```\n?', re.I | re.M)
+_REQ = threading.local()
 def _strip_ascii_art(t: str) -> str:
-    """A text answer must not contain fake 'animations' drawn with characters."""
+    """A text answer must not contain fake 'animations': ASCII frames, or programs that animate/plot (unless code was asked for)."""
     if not t or "```" not in t: return t
     t2 = _ASCII_HEAD.sub("", t)
     t2 = _ASCII_BLOCK.sub("", t2)
+    if not getattr(_REQ, "code_ok", False):
+        t2 = _ANIM_CODE.sub("", t2)
+        t2 = re.sub(r'^#{1,6}[^\n]*\b(animation|simulation|visuali[sz]ation)\b[^\n]*\(\s*(python|matplotlib|code|js|javascript)[^\n]*\n+(?=#|\Z)', "", t2, flags=re.I | re.M)
     return re.sub(r'\n{3,}', '\n\n', t2) if t2 != t else t
 
 def _out(reply="", thinking="", sources=None, **extra):
@@ -2227,6 +2235,17 @@ def scene_wanted(q: str) -> bool:
                            r'bernoulli|venturi|continuity equation|torricelli|efflux|buoyan\w*|archimedes|floats?|floating|'
                            r'viscosity|viscous|terminal velocity|stokes|isothermal|adiabatic|isobaric|isochoric|carnot|'
                            r'piston|p-?v (diagram|graph)|first law of thermodynamics|ideal gas)\b', q, re.I)
+    # any physics PROBLEM (motion, forces, energy…) is animated, even without a named object; a bare definition stays text
+    moving = re.search(r'\b(particle|body|object|car|train|bus|bike|cycle|ball|stone|bullet|rocket|lift|elevator|man|boy|girl|'
+                       r'moves?|moving|travels?|travell?ed|slides?|sliding|decelerat\w*|retard\w*|resist\w*|drag|brakes?|'
+                       r'distance|displacement|speed|velocity|acceleration|work done|power|energy|impulse|recoil|'
+                       r'halved|doubled|comes? to rest|stops?)\b', q, re.I)
+    numbers = re.search(r'\d+(\.\d+)?\s*(m|cm|km|kg|g|s|sec|seconds?|min|h|n|j|w|m/s|ms-?1|m\s*s\^?-1|km/h|kmph|°|degrees?)\b', q, re.I)
+    asks = re.search(r'\b(find|calculate|determine|how (far|long|much|fast|many)|what (is|will be) the (time|distance|speed|velocity|'
+                     r'acceleration|force|tension|height|range|work|energy|power)|show that|prove|explain|why|when)\b', q, re.I)
+    definition = re.search(r'^\s*(what is|define|definition of|meaning of|full form)\b', q, re.I) and not numbers and not model_word
+    if (PHYS_RE.search(q) or moving) and (numbers or asks) and not definition and (moving or model_word or PHYS_RE.search(q)):
+        return True
     if (PHYS_RE.search(q) or model_word) and ((model_word and (TEACH_RE.search(q) or SOLVE_RE.search(q) or VIS_ASK_RE.search(q) or
                                re.search(r'\b(find|calculate|how|why|what|which|compare|show|zero|maximum|minimum|draw|true|correct|statements?|determine|evaluate|compute)\b', q, re.I)))
                               or VIS_ASK_RE.search(q)):
@@ -2452,7 +2471,9 @@ _SEC_MARKS = [("sim", "Use kind 'sim'"), ("system", "For anything with SEVERAL b
               ("chem", "CHEMISTRY"), ("fluid", "FLUIDS:"), ("thermo", "THERMODYNAMICS:"), ("plots", "Any 'sim' may add"),
               ("ganim", "ANIMATED GRAPHS"), ("tail", "Write the 'say' text")]
 _SEC_RE = {
-    "system": r"\b(blocks?|pulley|atwood|string|tension|connected|two[- ]body|n[- ]body|three[- ]body|system of|rolling|rolls?|cylinder|"
+    "system": r"\b(particle|body|object|car|train|bus|ball|stone|bullet|lift|moves?|moving|travels?|slides?|decelerat\w*|retard\w*|"
+              r"resist\w*|drag|brakes?|speed|velocity|distance|displacement|halved|comes? to rest|work done|energy|"
+              r"blocks?|pulley|atwood|string|tension|connected|two[- ]body|n[- ]body|three[- ]body|system of|rolling|rolls?|cylinder|"
               r"disc|disk|sphere|ring|rod|plank|torque|moment of inertia|rotation\w*|pivot\w*|hinge\w*|gravitat\w*|collision|wedge|"
               r"free[- ]body|fbd|components?|orbit\w*|planets?)\b",
     "space": r"\b(precess\w*|gyroscope|spinning top|top|cone|axle|3d|three[- ]dimension\w*|angular momentum|"
@@ -3095,6 +3116,7 @@ def chat(req: ChatRequest):
 
     q = (req.query or _extract_query(req.message)).strip()
     q = re.sub(r'^(mm+|um+|uh+|hmm+|hm+|err+|ah+|oh+)\s+', '', q, flags=re.I).strip()
+    _REQ.code_ok = bool(CODEY_RE.search(q) or re.search(r'\b(code|program|script|python|matplotlib|javascript|java|c\+\+)\b', q, re.I))   # only then may an answer contain animation code
     lang = (req.language or "English").strip()
     saver = req.saver if req.saver in ("max", "balanced", "quality") else "max"
     rules = client_rules(req.prefs)
