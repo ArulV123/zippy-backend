@@ -24,7 +24,7 @@ OPTIONAL free keys (Render → Environment). Each may have extras: NAME_1 … NA
 Render start command:  uvicorn main:app --host 0.0.0.0 --port $PORT
 """
 
-from fastapi import FastAPI, Response
+from fastapi import FastAPI, Response, HTTPException
 from collections import OrderedDict
 import asyncio
 from fastapi.middleware.cors import CORSMiddleware
@@ -1168,7 +1168,7 @@ TOPIC_REF_RE = re.compile(r'\b(topic|chapter|lesson|subject|concept|same|above|p
                           r'examples|explain again|elaborate|translate)\b', re.I)
 FILLER_RE = re.compile(r'\b(please|pls|plz|can|could|would|you|u|me|give|make|create|generate|prepare|write|show|some|a|an|the|'
                        r'and|on|of|for|about|with|more|few|quick|short|easy|hard|medium|difficult|new|another|again|now|'
-                       r'questions?|qs?|mcqs?|quiz+e?s?|tests?|flash\s?cards?|flashcards?|cards?|revision|practice|notes?|'
+                       r'questions?|qs?|mcqs?|quiz+e?s?|tests?|flash\s?cards?|flashcards?|cards?|revision|practice|notes?|mind|maps?|mindmaps?|concept|diagram|'
                        r'one|two|three|four|five|six|seven|eight|nine|ten|\d+|i|want|need|just|only|also|to|do|it|this|that)\b', re.I)
 
 def has_own_topic(q: str) -> bool:
@@ -1606,9 +1606,14 @@ def wants_image(q: str, history: list) -> tuple[bool, str]:
             break
     if prev and IMG_FOLLOW_RE.search(q.strip()):
         return True, prev
-    if IMG_RE.search(q) and not IMG_NOT_RE.search(q):
+    if IMG_RE.search(q) and not IMG_NOT_RE.search(q) and not DIAGRAM_RE.search(q):
         return True, ""
     return False, ""
+
+# exact teaching figures are drawn by the visual explainer, not painted by an image model
+DIAGRAM_RE = re.compile(r'\b(ray diagram|free[- ]body|vector diagram|force diagram|graph|plot|parabola|curve of|axes|coordinate|'
+                        r'triangle|circle|angle|pendulum|projectile|inclined? plane|lens|mirror|spring|circuit|velocity|acceleration|'
+                        r'trajectory|geometry|equation|function|y\s*=)\b', re.I)
 
 _imgprompt_cache: dict = {}
 
@@ -1946,6 +1951,7 @@ class ChatRequest(BaseModel):
     nocache: bool = False             # Retry button → always make a fresh answer
     prefs: dict = {}                  # app settings (tone, length, language rule…) — replaces a long instruction block
     saver: str = "max"                # quota saver: "max" | "balanced" | "quality"
+    material: str = ""                # text picked on the device from the user's PDF / notes (reader)
 
 class OcrRequest(BaseModel):
     image: str                        # base64 (or data URL), keep under ~1 MB
@@ -2116,7 +2122,7 @@ async def tts(req: TTSRequest):
         return Response(status_code=503)
     voice = await pick_voice(req.lang, "female" if req.gender == "female" else "male")
     rate = f"{round((max(0.5, min(2.0, req.rate)) - 1) * 100):+d}%"
-    pitch = f"{round((max(0.5, min(2.0, req.pitch)) - 1) * 40):+d}Hz"
+    pitch = f"{round((max(0.5, min(2.0, req.pitch)) - 1) * 60):+d}Hz"     # wide enough for feeling, still natural
     key = (text, voice, rate, pitch)
     audio = _tts_cache.get(key)
     if audio is None:
@@ -2136,6 +2142,323 @@ async def tts(req: TTSRequest):
     else:
         _tts_cache.move_to_end(key)
     return Response(audio, media_type="audio/mpeg", headers={"X-Voice": voice, "Cache-Control": "public, max-age=86400"})
+
+# ─────────────────────────────────────────────────────────────────────
+#  VISUAL MATHS — one call returns a small "scene": working lines, steps to say,
+#  and what to point at. The page plots graphs/figures exactly from the maths.
+# ─────────────────────────────────────────────────────────────────────
+VIS_MATH_RE = re.compile(r'\b(graphs?|plot|sketch|curves?|parabola|hyperbola|ellipse|slope|gradient|intercepts?|tangent|'
+                         r'integrat\w*|area under|area between|differentiat\w*|derivatives?|maxim(a|um|ise|ize)|minim(a|um|ise|ize)|'
+                         r'turning points?|triangles?|circles?|angles?|chord|radius|diameter|perimeter|area of|pythagoras|hypotenuse|'
+                         r'coordinates?|distance between|mid-?point|section formula|vectors?|projectile|trajectory|quadratic|'
+                         r'roots of|zeroe?s of|linear equations?|pair of linear|simultaneous|inequalit\w*|trigonometr\w*|'
+                         r'heights? and distances?|elevation|depression|sin|cos|tan|polygon|rectangle|square|rhombus|'
+                         r'trapezium|parallelogram|cylinder|cone|sphere|limits?|ladder|shadow|tower|pole|building|kite string)\b|\by\s*=|f\s*\(\s*x\s*\)|\bx\s*\^\s*\d', re.I)
+VIS_ASK_RE = re.compile(r'\b(visual(ly|ise|ize)?|animat\w*|diagram|draw|show me|graph of|plot|picture|explain (it )?(with|using) (a )?(graph|figure|diagram))\b', re.I)
+PHYS_RE = re.compile(r'\b(pendulum|oscillat\w*|swing\w*|bob|simple harmonic|shm|spring|hooke|projectile|thrown|launched|'
+                     r'trajectory|range|free fall|falling|inclined? plane|incline|slope|friction|normal (force|reaction)|block|'
+                     r'circular motion|centripetal|revolv\w*|orbit\w*|velocity|acceleration|force|tension|momentum|kinetic|potential energy|'
+                     r'lens(es)?|mirrors?|ray diagram|image formation|focal length|refraction|reflection|convex|concave|magnification|'
+                     r'motion|speed|gravity|weight)\b', re.I)
+TEACH_RE = re.compile(r'\b(explain|how|why|what is|what are|understand|teach|meaning|doubt|help me)\b', re.I)
+NOT_MATH_RE = re.compile(r'\b(heart|cell|flower|plant|leaf|eye|ear|brain|kidney|lungs?|digestive|neuron|atom model|circuit diagram|map of|'
+                         r'poem|story|essay|letter|history|war|code|program|python|javascript|html|image of|photo)\b', re.I)
+
+def scene_wanted(q: str) -> bool:
+    if NOT_MATH_RE.search(q): return False
+    model_word = re.search(r'\b(pendulum|oscillat\w*|swing\w*|bob|simple harmonic|shm|spring|projectile|thrown|launched|trajectory|'
+                           r'free fall|inclined? plane|incline|block on|friction|circular motion|centripetal|revolv\w*|orbit\w*|'
+                           r'lens(es)?|mirrors?|ray diagram|image formation|focal length|magnification)\b', q, re.I)
+    if PHYS_RE.search(q) and ((model_word and (TEACH_RE.search(q) or SOLVE_RE.search(q) or VIS_ASK_RE.search(q) or
+                               re.search(r'\b(find|calculate|how|why|what|show|zero|maximum|minimum|draw)\b', q, re.I)))
+                              or VIS_ASK_RE.search(q)):
+        return True
+    if not VIS_MATH_RE.search(q): return False
+    return bool(SOLVE_RE.search(q) or TEACH_RE.search(q) or VIS_ASK_RE.search(q) or
+                re.search(r"\b(integrat\w*|differentiat\w*|derivative|graph|plot|sketch|area|maxim\w*|minim\w*|limit|find|height|length|distance)\b", q, re.I))
+
+SIM_SPEC = {   # model: (parameters with safe ranges, ids you can point at, events, vectors)
+    "pendulum":   ({"L": (0.1, 20, 1), "theta0": (2, 80, 20), "g": (1, 30, 9.8), "m": (0.01, 100, 1)},
+                   ["bob", "string", "pivot", "path", "mean", "extreme", "v", "mg", "T", "a", "mgsin", "mgcos"],
+                   ["extreme", "mean"], ["v", "mg", "T", "a", "mgsin", "mgcos"]),
+    "spring":     ({"k": (1, 2000, 20), "m": (0.02, 50, 0.5), "A": (0.01, 1, 0.1)},
+                   ["mass", "spring", "eq", "extreme", "wall", "v", "F", "a"], ["extreme", "mean"], ["v", "F", "a"]),
+    "projectile": ({"v0": (1, 120, 20), "angle": (0, 90, 45), "h0": (0, 200, 0), "g": (1, 30, 9.8)},
+                   ["ball", "path", "apex", "H", "R", "v", "vx", "vy", "g"], ["apex", "land"], ["v", "vx", "vy", "g"]),
+    "incline":    ({"angle": (5, 70, 30), "mu": (0, 1.5, 0.2), "m": (0.1, 500, 2), "g": (1, 30, 9.8)},
+                   ["block", "incline", "angle", "mg", "N", "f", "mgsin", "mgcos", "a"], ["bottom"], ["mg", "N", "f", "mgsin", "mgcos", "a"]),
+    "circular":   ({"r": (0.1, 100, 2), "v": (0.1, 100, 4)}, ["obj", "circle", "center", "v", "ac", "r"], ["top", "bottom"], ["v", "ac", "r"]),
+    "lens":       ({"f": (1, 200, 15), "u": (1, 500, 30), "h": (0.2, 50, 3)},
+                   ["object", "image", "lens", "F", "F2", "2F", "2F2", "ray1", "ray2", "ray3", "axis"], [], []),
+    "mirror":     ({"f": (1, 200, 15), "u": (1, 500, 30), "h": (0.2, 50, 3)},
+                   ["object", "image", "mirror", "F", "C", "P", "ray1", "ray2", "ray3", "axis"], [], []),
+}
+
+_SCENE_IDS = re.compile(r'^[A-Za-z][\w]{0,11}$')
+
+def make_scene(query: str, language: str, ctx: str = "") -> dict | None:
+    system = (f"You are an excellent maths teacher making a short animated visual explanation. Today is {today_str()}.\n"
+              "Reply with ONLY JSON:\n"
+              '{"title":"short title","kind":"graph|geometry|board",'
+              '"graph":{"x":[xmin,xmax],"y":[ymin,ymax],"fns":[{"id":"f","expr":"x^2-4","label":"y = x^2 - 4","roots":true}],'
+              '"points":[{"id":"P","on":"f","x":2,"label":"(2, 0)"},{"id":"Q","x":1,"y":3,"label":"Q"}],'
+              '"shade":{"id":"A","fn":"f","from":0,"to":2},"lines":[{"id":"t","from":[0,-4],"to":[3,5],"label":"tangent"}]},'
+              '"geometry":{"points":{"A":[0,0],"B":[4,0],"C":[0,3]},"segments":[["A","B","4 cm"]],"angles":[["B","A","C","90°"]],'
+              '"circles":[{"id":"c1","center":"O","r":3}]},'
+              '"sim":{"model":"pendulum","params":{"L":1,"theta0":20},"vectors":["v"]},'
+              '"board":["LaTeX line 1","LaTeX line 2"],'
+              '"steps":[{"say":"one or two short spoken sentences","show":"id to point at",'
+              '"sim":{"do":"play|slow|pause|reset","rate":0.3,"until":"extreme","vectors":["v","mg"]}}],'
+              '"answer":"final answer"}\n'
+              "Use kind 'sim' (include only \"sim\") for motion, forces and optics. Models, their params, ids and events: "
+              "pendulum{L m,theta0 deg,g} ids bob,string,pivot,path,mean,extreme, vectors v,mg,T,a,mgsin,mgcos, events extreme,mean; "
+              "spring{k N/m,m kg,A m} ids mass,spring,eq,extreme,wall, vectors v,F,a, events extreme,mean; "
+              "projectile{v0 m/s,angle deg,h0 m,g} ids ball,path,apex,H,R, vectors v,vx,vy,g, events apex,land; "
+              "incline{angle deg,mu,m kg,g} ids block,incline,angle, vectors mg,N,f,mgsin,mgcos,a, events bottom; "
+              "circular{r m,v m/s} ids obj,circle,center, vectors v,ac,r, events top,bottom; "
+              "lens{type convex|concave,f cm,u cm,h cm} and mirror{type concave|convex,f cm,u cm,h cm} ids object,image,F,F2,2F,C,P,ray1,ray2,ray3 "
+              "(f and u as positive distances; the page applies the sign convention). The page computes the motion exactly. "
+              "Steps control it: first let it run ('play') while introducing; to explain a moment use {\"do\":\"slow\",\"until\":event} "
+              "and point 'show' at the part (it pauses there, zooms and circles it); turn on the vectors that prove the point; "
+              "finish with {\"do\":\"play\"} and show '' to zoom out. A vector of length zero is drawn as '= 0'.\n"
+              "Rules: kind 'graph' for functions/equations/calculus/coordinates (include only \"graph\"); 'geometry' for "
+              "shapes, angles, triangles, circles, heights and distances (include only \"geometry\", coordinates must match "
+              "the given lengths and angles exactly); 'board' when a picture would not help. 'board' is always present: "
+              "2-8 lines of correct working or key equations in LaTeX without $ signs. 4-8 steps; each step points at ONE thing: a graph/"
+              "figure id (fn, point, shade, line id; geometry point 'A', segment 'AB', angle 'BAC', circle id) or a board "
+              "line 'L1', 'L2'…. 'expr' is plain maths for a computer: x, + - * / ^, sqrt(), sin(), cos(), tan(), ln(), "
+              "log(), abs(), exp(), pi, e — never LaTeX. Pick axis ranges that show the important part. Use 'on' for points "
+              "on a curve (the page computes y). Steps speak naturally, like a friendly teacher; maths in steps may use $..$. "
+              f"Work the answer out carefully and double-check it. Language: {language or 'English'}.")
+    user = query + (f"\n\nConversation so far (use its topic if the request doesn't name one):\n{ctx}" if ctx else "")
+    try:
+        raw, used = llm_patient([{"role": "system", "content": system}, {"role": "user", "content": user}],
+                                "chat", max_tokens=1600, temperature=0.25, json_mode=True)
+    except Exception as e:
+        print(f"[scene] {e}"); return None
+    d = _parse_json(raw)
+    if not isinstance(d, dict): return None
+    kind = d.get("kind") if d.get("kind") in ("graph", "geometry", "board", "sim") else "board"
+    board = [str(x).strip().strip("$").strip() for x in (d.get("board") or []) if str(x).strip()][:10]
+    sim = None
+    sd = d.get("sim") if kind == "sim" else None
+    if isinstance(sd, dict) and sd.get("model") in SIM_SPEC:
+        spec = SIM_SPEC[sd["model"]]; prm = {}
+        for k, (lo, hi, dflt) in spec[0].items():
+            try: prm[k] = max(lo, min(hi, float((sd.get("params") or {}).get(k, dflt))))
+            except Exception: prm[k] = dflt
+        if sd["model"] in ("lens", "mirror"):
+            prm["type"] = "concave" if "concave" in str((sd.get("params") or {}).get("type", "")).lower() else "convex"
+        sim = {"model": sd["model"], "params": prm, "vectors": [v for v in (sd.get("vectors") or []) if v in spec[3]][:6]}
+    def step_of(st):
+        o = {"say": str(st.get("say", "")).strip()[:400], "show": str(st.get("show", "")).strip()[:16]}
+        a = st.get("sim")
+        if sim and isinstance(a, dict):
+            spec = SIM_SPEC[sim["model"]]; act = {}
+            if a.get("do") in ("play", "slow", "pause", "reset"): act["do"] = a["do"]
+            try:
+                if a.get("rate") is not None: act["rate"] = max(0.05, min(3.0, float(a["rate"])))
+            except Exception: pass
+            if a.get("until") in spec[2]: act["until"] = a["until"]
+            if isinstance(a.get("vectors"), list): act["vectors"] = [v for v in a["vectors"] if v in spec[3]][:6]
+            if act: o["sim"] = act
+        return o
+    steps = [step_of(st) for st in (d.get("steps") or []) if isinstance(st, dict) and str(st.get("say", "")).strip()][:10]
+    if (len(board) < 2 and not sim) or len(steps) < 2: return None
+    out = {"title": str(d.get("title") or "Visual explanation").strip()[:90], "kind": kind, "board": board, "steps": steps,
+           "answer": str(d.get("answer") or "").strip()[:200]}
+    g = d.get("graph") if kind == "graph" else None
+    if isinstance(g, dict):
+        def rng(v, dflt):
+            try:
+                a, b = float(v[0]), float(v[1]); return [a, b] if a < b and b - a < 1e6 else dflt
+            except Exception: return dflt
+        fns = [{"id": str(f.get("id") or f"f{i}")[:12], "expr": str(f.get("expr") or "")[:90], "label": str(f.get("label") or "")[:50],
+                "roots": bool(f.get("roots"))} for i, f in enumerate(g.get("fns") or []) if isinstance(f, dict) and f.get("expr")][:4]
+        pts = []
+        for p_ in (g.get("points") or [])[:8]:
+            if not isinstance(p_, dict): continue
+            try:
+                q_ = {"id": str(p_.get("id") or "P")[:12], "x": float(p_["x"]), "label": str(p_.get("label") or "")[:30]}
+                if p_.get("on"): q_["on"] = str(p_["on"])[:12]
+                elif p_.get("y") is not None: q_["y"] = float(p_["y"])
+                else: continue
+                pts.append(q_)
+            except Exception: continue
+        lines = []
+        for l_ in (g.get("lines") or [])[:4]:
+            try: lines.append({"id": str(l_.get("id") or "l")[:12], "from": [float(l_["from"][0]), float(l_["from"][1])],
+                               "to": [float(l_["to"][0]), float(l_["to"][1])], "label": str(l_.get("label") or "")[:30]})
+            except Exception: continue
+        sh = g.get("shade")
+        if isinstance(sh, dict):
+            try: sh = {"id": str(sh.get("id") or "A")[:12], "fn": str(sh.get("fn") or (fns[0]["id"] if fns else ""))[:12],
+                       "fn2": str(sh.get("fn2") or "")[:12], "from": float(sh["from"]), "to": float(sh["to"])}
+            except Exception: sh = None
+        else: sh = None
+        if fns or pts:
+            out["graph"] = {"x": rng(g.get("x"), [-5, 5]), "y": rng(g.get("y"), [-5, 5]), "fns": fns, "points": pts, "lines": lines,
+                            **({"shade": sh} if sh else {})}
+    geo = d.get("geometry") if kind == "geometry" else None
+    if isinstance(geo, dict) and isinstance(geo.get("points"), dict):
+        P = {}
+        for k, v in list(geo["points"].items())[:14]:
+            try:
+                if _SCENE_IDS.match(str(k)): P[str(k)] = [float(v[0]), float(v[1])]
+            except Exception: continue
+        segs = [[str(x[0]), str(x[1]), str(x[2]) if len(x) > 2 else ""] for x in (geo.get("segments") or [])
+                if isinstance(x, list) and len(x) >= 2 and str(x[0]) in P and str(x[1]) in P][:20]
+        angs = [[str(x[0]), str(x[1]), str(x[2]), str(x[3]) if len(x) > 3 else ""] for x in (geo.get("angles") or [])
+                if isinstance(x, list) and len(x) >= 3 and all(str(x[i]) in P for i in range(3))][:8]
+        circ = []
+        for c in (geo.get("circles") or [])[:3]:
+            try:
+                if str(c.get("center")) in P: circ.append({"id": str(c.get("id") or "c")[:12], "center": str(c["center"]), "r": float(c["r"])})
+            except Exception: continue
+        if len(P) >= 2: out["geometry"] = {"points": P, "segments": segs, "angles": angs, "circles": circ}
+    if sim: out["sim"] = sim
+    elif kind == "sim": out["kind"] = "board"
+    if out["kind"] not in ("board", "sim") and "graph" not in out and "geometry" not in out: out["kind"] = "board"
+    print(f"[scene] {out['kind']} · {len(steps)} steps via {used}")
+    return out
+
+
+# ─────────────────────────────────────────────────────────────────────
+#  MIND MAPS — the model writes a short indented outline (cheapest format);
+#  the page draws it
+# ─────────────────────────────────────────────────────────────────────
+MM_RE = re.compile(r'\b(mind ?-?maps?|concept ?maps?|mindmaps?|spider ?(diagram|map)|topic ?map)\b', re.I)
+
+def parse_outline(text: str, max_nodes: int = 90) -> dict | None:
+    """'Root\n- A\n  - A1\n- B' → {"t": "Root", "c": [{"t": "A", "c": [{"t": "A1"}]}, {"t": "B"}]}"""
+    lines = [l.rstrip() for l in (text or "").replace("\t", "  ").split("\n") if l.strip() and not l.strip().startswith("```")]
+    root, stack, count = None, [], 0
+    for l in lines:
+        m = re.match(r'^(\s*)(?:[-*•+]|\d+[.)])\s+(.*)$', l)
+        label = re.sub(r'\*\*|__|`|^#+\s*', '', (m.group(2) if m else l.strip())).strip().strip(":").strip()
+        label = re.sub(r'\s+', ' ', label)[:60]
+        if not label: continue
+        if root is None and not m:
+            root = {"t": re.sub(r'^(title|topic|mind ?map)\s*:\s*', '', label, flags=re.I), "c": []}; stack = [(-1, root)]; continue
+        if root is None:
+            root = {"t": "Mind map", "c": []}; stack = [(-1, root)]
+        if not m: continue
+        depth = len(m.group(1)) // 2
+        while len(stack) > 1 and stack[-1][0] >= depth: stack.pop()
+        if len(stack) > 4: continue                      # keep it readable: 4 levels
+        node = {"t": label, "c": []}
+        stack[-1][1]["c"].append(node); stack.append((depth, node)); count += 1
+        if count >= max_nodes: break
+    def tidy(n):
+        n["c"] = [tidy(c) for c in n["c"]]
+        if not n["c"]: n.pop("c")
+        return n
+    return tidy(root) if root and root.get("c") else None
+
+def make_mindmap(query: str, language: str, extra: str = "", ctx: str = "", expand: str = "", have: list | None = None) -> dict | None:
+    if expand:
+        system = (f"Add 3-6 sub-points under the branch “{expand[:80]}” of a mind map about “{query[:80]}”. "
+                  "Reply with ONLY a list, one point per line starting with '- ' (use '  - ' for at most one deeper level). "
+                  f"Labels 1-6 words, exam-useful, accurate. Language: {language or 'English'}." +
+                  (f" Don't repeat: {', '.join(have[:12])}." if have else ""))
+        user = expand
+    else:
+        system = ("Make an accurate, exam-useful mind map. Reply with ONLY an indented outline: first line = central topic; "
+                  "then '- ' main branches (4-7), each with '  - ' sub-points (2-5), and optionally '    - ' details "
+                  "(only where they really help). Labels 1-6 words, no sentences, no numbering, no extra text. "
+                  f"Write in {language or 'English'}.")
+        user = query + (f"\n\nConversation so far (use its topic if the request doesn't name one):\n{ctx}" if ctx else "") + \
+               (f"\n\nBase it on this material:\n{extra[:3500]}" if extra else "")
+    try:
+        raw, _ = llm_patient([{"role": "system", "content": system}, {"role": "user", "content": user}],
+                             "chat", max_tokens=380 if expand else 900, temperature=0.35)
+    except Exception as e:
+        print(f"[mindmap] {e}"); return None
+    if expand:
+        tree = parse_outline("X\n" + raw)
+        return {"c": tree["c"]} if tree else None
+    tree = parse_outline(raw)
+    if not tree: return None
+    return {"title": tree["t"], "root": tree}
+
+class MindmapRequest(BaseModel):
+    topic: str
+    language: str = "English"
+    expand: str = ""
+    have: list[str] = []
+    material: str = ""
+
+@app.post("/mindmap")
+def mindmap(req: MindmapRequest):
+    topic = (req.topic or "").strip()[:300]
+    if not topic: raise HTTPException(400, "empty")
+    out = make_mindmap(topic, req.language, (req.material or "")[:3500], expand=(req.expand or "")[:120], have=req.have[:20])
+    if not out: raise HTTPException(503, "busy")
+    return out
+
+
+# ─────────────────────────────────────────────────────────────────────
+#  TIMETABLE — one small call; the page keeps the timetable on the device
+# ─────────────────────────────────────────────────────────────────────
+class TimetableRequest(BaseModel):
+    prompt: str
+    current: str = ""
+    title: str = ""
+    language: str = "English"
+
+TT_DAY = {d: i for i, d in enumerate(["mon", "tue", "wed", "thu", "fri", "sat", "sun"])}
+TT_TIME = re.compile(r'^\s*(\d{1,2})[:.](\d{2})\s*(am|pm)?\s*$', re.I)
+
+def _tt_time(t: str) -> int | None:
+    m = TT_TIME.match(str(t or ""))
+    if not m: return None
+    h, mi = int(m.group(1)), int(m.group(2))
+    if m.group(3): h = h % 12 + (12 if m.group(3).lower() == "pm" else 0)
+    return h * 60 + mi if 0 <= h <= 24 and 0 <= mi < 60 else None
+
+@app.post("/timetable")
+def timetable(req: TimetableRequest):
+    prompt = (req.prompt or "").strip()[:500]
+    if not prompt: raise HTTPException(400, "empty")
+    current = "\n".join((req.current or "").splitlines()[:120])
+    n_est = max(20, len(current.splitlines()) + 25)
+    system = ("You plan realistic weekly student timetables. Reply with ONLY JSON: "
+              '{"title":"short title","slots":[["Mon","17:00","18:00","Maths","short note or empty","one emoji"]]}. '
+              "Days Mon Tue Wed Thu Fri Sat Sun; 24-hour HH:MM on 5-minute steps; no overlaps within a day; "
+              "sessions 30-90 min with short breaks; subject names 1-3 words; notes ≤ 5 words (chapter/task) or empty. "
+              "Only include school hours, meals, sleep or play if the user mentions them. "
+              f"Write titles and notes in {req.language or 'English'}. "
+              "If a current timetable is given, apply the user's change and return the FULL updated timetable.")
+    user = prompt + (f"\n\nCurrent timetable{(' “' + req.title[:60] + '”') if req.title else ''}:\n{current}" if current else "")
+    try:
+        raw, used = llm_patient([{"role": "system", "content": system}, {"role": "user", "content": user}],
+                                "chat", max_tokens=min(3200, 200 + n_est * 26), temperature=0.35, json_mode=True)
+    except Exception as e:
+        print(f"[timetable] {e}"); raise HTTPException(503, "busy")
+    d = _parse_json(raw) or {}
+    rows = d.get("slots") or []
+    if not rows:                                  # cut off → keep every complete row
+        rows = [json.loads(m) for m in re.findall(r'\[\s*"[A-Za-z]{3}"\s*,\s*"[^"]*"\s*,\s*"[^"]*"\s*,\s*"[^"]*"(?:\s*,\s*"[^"]*")*\s*\]', raw or "")]
+    out, seen = [], set()
+    for r in rows:
+        if isinstance(r, dict): r = [r.get("day"), r.get("start") or r.get("s"), r.get("end") or r.get("e"), r.get("title") or r.get("subject"), r.get("note", ""), r.get("emoji", "")]
+        if not isinstance(r, list) or len(r) < 4: continue
+        day = TT_DAY.get(str(r[0]).strip().lower()[:3]); a, b = _tt_time(r[1]), _tt_time(r[2])
+        title = re.sub(r'\s+', ' ', str(r[3] or "")).strip()[:40]
+        if day is None or a is None or b is None or b <= a or not title: continue
+        if any(day == x["day"] and a < x["_b"] and x["_a"] < b for x in out): continue      # drop overlaps
+        key = (day, a, title.lower())
+        if key in seen: continue
+        seen.add(key)
+        emoji = str(r[5]).strip()[:4] if len(r) > 5 and r[5] and not re.search(r'[A-Za-z0-9]', str(r[5])) else ""
+        out.append({"day": day, "s": f"{a // 60:02d}:{a % 60:02d}", "e": f"{b // 60:02d}:{b % 60:02d}", "title": title,
+                    "note": str(r[4] or "").strip()[:60] if len(r) > 4 else "", "sticker": emoji, "_a": a, "_b": b})
+    for x in out: x.pop("_a"); x.pop("_b")
+    if not out: raise HTTPException(503, "unusable")
+    out.sort(key=lambda x: (x["day"], x["s"]))
+    print(f"[timetable] {len(out)} slots via {used}")
+    return {"title": str(d.get("title") or "").strip()[:60], "slots": out}
+
 
 @app.post("/ocr")
 def ocr(req: OcrRequest):
@@ -2229,6 +2552,7 @@ def chat(req: ChatRequest):
 
     # ── 3. Flashcards / quiz (school topics use the newest textbook found online) ──
     def school_material() -> tuple[str, list]:
+        if req.material: return req.material[:4500], []          # the reader already picked the right parts
         extra = req.message if "ATTACHED FILE CONTENT" in req.message else ""
         srcs = []
         if CURRIC_RE.search(q):
@@ -2242,6 +2566,10 @@ def chat(req: ChatRequest):
     hist_ok = [h for h in (req.history or []) if isinstance(h, dict) and h.get("content") and h.get("role") in ("user", "assistant")]
     study_ctx = (history_digest(hist_ok[-4:]) if not has_own_topic(q) or TOPIC_REF_RE.search(q) or FOLLOWUP_RE.search(q)
                  else topic_line(hist_ok)) if hist_ok else ""
+    if MM_RE.search(q) and not CODEY_RE.search(q):
+        extra, msrc = school_material()
+        mm = make_mindmap(q, lang, extra, study_ctx)
+        if mm: return _out("", "Made a mind map.", msrc, mindmap=mm)
     cards_wanted = bool(FLASH_RE.search(q)) and not CODEY_RE.search(q)
     quiz_wanted = bool(QUIZ_RE.search(q)) and not QUIZ_NOT_RE.search(q) and \
         (not cards_wanted or bool(re.search(r'\b(questions?|mcqs?|quiz+e?s?|tests?)\b', FLASH_RE.sub(" ", q), re.I)))
@@ -2257,6 +2585,10 @@ def chat(req: ChatRequest):
         if quiz and not deck: return _out("", f"Built a {len(quiz['questions'])}-question quiz.", ssrc, quiz=quiz)
         # builders busy → plain text in a fixed format below; the page turns it into the quiz / cards
         if not memory and study_ctx: memory = study_ctx
+
+    if not req.images and "ATTACHED FILE CONTENT" not in req.message and not quiz_wanted and not cards_wanted and scene_wanted(q if has_own_topic(q) and "Visual explanation" not in study_ctx else (q + " " + study_ctx)):
+        sc = make_scene(q, lang, study_ctx)
+        if sc: return _out("", "Made a visual explanation.", [], scene=sc)
 
     # ── 4. Instant replies ──
     tl = re.sub(r'[^\w\s]', '', q.lower()).strip()
