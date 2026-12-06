@@ -2211,7 +2211,7 @@ VIS_MATH_RE = re.compile(r'\b(graphs?|plot|sketch|curves?|parabola|hyperbola|ell
                          r'roots of|zeroe?s of|linear equations?|pair of linear|simultaneous|inequalit\w*|trigonometr\w*|'
                          r'heights? and distances?|elevation|depression|sin|cos|tan|polygon|rectangle|square|rhombus|'
                          r'trapezium|parallelogram|cylinder|cone|sphere|limits?|ladder|shadow|tower|pole|building|kite string)\b|\by\s*=|f\s*\(\s*x\s*\)|\bx\s*\^\s*\d', re.I)
-VIS_ASK_RE = re.compile(r'\b(visual(ly|ise|ize)?|animat\w*|diagram|draw|show me|graph of|plot|picture|explain (it )?(with|using) (a )?(graph|figure|diagram))\b', re.I)
+VIS_ASK_RE = re.compile(r'\b(visual(ly|ise|ize)?|animat\w*|simulat\w*|diagram|draw|show me|graph of|plot|picture|explain (it )?(with|using) (a )?(graph|figure|diagram))\b', re.I)
 PHYS_RE = re.compile(r'\b(pendulum|oscillat\w*|swing\w*|bob|simple harmonic|shm|spring|hooke|projectile|thrown|launched|'
                      r'trajectory|range|free fall|falling|inclined? plane|incline|slope|friction|normal (force|reaction)|block|'
                      r'circular motion|centripetal|revolv\w*|orbit\w*|velocity|acceleration|force|tension|momentum|kinetic|potential energy|'
@@ -2507,6 +2507,15 @@ def _scene_manual(system: str, topic: str) -> str:
     return head + "".join(parts[k] for k in order if k in want) + parts["tail"]
 
 def make_scene(query: str, language: str, ctx: str = "", solution: str = "") -> dict | None:
+    """A visual explanation; if the first attempt can't be used, one simpler attempt before giving up."""
+    sc = _make_scene(query, language, ctx, solution)
+    if sc is None:
+        print("[scene] first attempt unusable — one simpler try")
+        sc = _make_scene(query + "\n\n(Keep it simple and complete: valid JSON in the schema, 4-5 steps, board of 2-5 lines, "
+                         "and a sim, graph or geometry that shows this exact problem.)", language, ctx, solution)
+    return sc
+
+def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") -> dict | None:
     system = (f"You are an excellent maths teacher making a short animated visual explanation. Today is {today_str()}.\n"
               "Reply with ONLY JSON:\n"
               '{"title":"short title","kind":"graph|geometry|board",'
@@ -3205,7 +3214,17 @@ def chat(req: ChatRequest):
         if not memory and study_ctx: memory = study_ctx
 
     plain_q = not req.images and "ATTACHED FILE CONTENT" not in req.message and not quiz_wanted and not cards_wanted
-    visual = plain_q and scene_wanted(q if has_own_topic(q) and "Visual explanation" not in study_ctx else (q + " " + study_ctx))
+    # "give animation", "animate it", "show it as a simulation": animate the problem asked just before
+    scene_q = q
+    if re.search(r'\b(animat\w*|simulat\w*|visuali[sz]\w*|visual|show (it|me|this|that)|demo|video)\b', q, re.I):
+        bare = re.sub(r'\b(give|show|make|create|do|draw|can|could|would|you|please|pls|plz|me|us|the|a|an|it|this|that|in|as|with|of|for|'
+                      r'now|also|again|one|its|is|to|and|same|above|question|problem|answer|animat\w*|simulat\w*|visuali[sz]\w*|visual|'
+                      r'diagram|video|demo|explain|explanation|by|using|an?)\b', " ", re.sub(r'[^\w\s]', ' ', q), flags=re.I).strip()
+        if not bare:
+            ups = [m.strip() for m in re.findall(r'(?:^|\n)User: (.*?)(?=\nAssistant:|\nUser:|$)', req.message, re.S)]
+            prev = next((u for u in reversed(ups[:-1]) if len(u) > 12), "")
+            if prev: scene_q = prev[:1500] + " — explain it with an animation"
+    visual = plain_q and scene_wanted(scene_q if scene_q != q else (q if has_own_topic(q) and "Visual explanation" not in study_ctx else (q + " " + study_ctx)))
     if plain_q and is_hard(q):                       # very hard: think carefully first, then draw from the checked solution
         sol = careful_solve(q, lang, study_ctx)
         if sol and visual:
@@ -3216,7 +3235,7 @@ def chat(req: ChatRequest):
         if sol:
             return _out(sol, "Solved with careful reasoning.", [], study=True, steps=False)
     if visual:
-        sc = make_scene(q, lang, study_ctx)
+        sc = make_scene(scene_q, lang, study_ctx)
         if sc: return _out("", "Made a visual explanation.", [], scene=sc)
 
     # ── 4. Instant replies ──
