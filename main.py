@@ -1614,7 +1614,7 @@ def wants_image(q: str, history: list) -> tuple[bool, str]:
     return False, ""
 
 # exact teaching figures are drawn by the visual explainer, not painted by an image model
-DIAGRAM_RE = re.compile(r'\b(ray diagram|free[- ]body|vector diagram|force diagram|graph|plot|parabola|curve of|axes|coordinate|'
+DIAGRAM_RE = re.compile(r'\b(flow ?-?charts?|flow diagrams?|process flow|decision trees?|swim ?-?lanes?|workflow|ray diagram|free[- ]body|vector diagram|force diagram|graph|plot|parabola|curve of|axes|coordinate|'
                         r'triangle|circle|angle|pendulum|projectile|inclined? plane|lens|mirror|spring|circuit|velocity|acceleration|'
                         r'trajectory|geometry|equation|function|y\s*=)\b', re.I)
 
@@ -2774,6 +2774,100 @@ def make_mindmap(query: str, language: str, extra: str = "", ctx: str = "", expa
     if not tree: return None
     return {"title": tree["t"], "root": tree}
 
+# ─────────────────────────────────────────────────────────────────────
+#  FLOWCHARTS — the AI writes a short outline once; the page draws it in many formats and edits it for free
+# ─────────────────────────────────────────────────────────────────────
+FLOW_RE = re.compile(r'\b(flow ?-?charts?|flow diagrams?|process (flow|diagram|chart)|decision trees?|swim ?-?lanes?|'
+                     r'workflow (diagram|chart)|algorithm (diagram|chart)|activity diagram)\b', re.I)
+FLOW_SHAPES = {"start", "end", "step", "decision", "io", "doc", "db", "sub", "note"}
+FLOW_FORMATS = {"classic", "horizontal", "swimlane", "steps", "timeline", "cycle"}
+FLOW_THEMES = {"ink", "blue", "color"}
+FLOW_DSL = ("Write it in EXACTLY this format, nothing else:\n"
+            "TITLE: short title\n"
+            "FORMAT: classic|horizontal|swimlane|steps|timeline|cycle   (only if the user asked for a layout; else omit)\n"
+            "THEME: ink|blue|color   (only if the user asked for colours/style; else omit)\n"
+            "LANES: Name 1 | Name 2   (only for swimlanes: who/what does each step)\n"
+            "NODES:\n"
+            "1 | start | Start\n"
+            "2 | io | Enter marks | Student\n"
+            "3 | decision | Marks ≥ 40?\n"
+            "EDGES:\n"
+            "1 > 2\n"
+            "3 > 4 | Yes\n"
+            "Node line = id | shape | text (2-8 words) | lane (only with LANES). Shapes: start, end, step, decision "
+            "(a question; its edges are labelled, e.g. Yes/No), io (input/output), doc, db (stored data), sub (sub-process), "
+            "note. Edge line = from > to | optional label; loops back are allowed. Every decision has 2+ labelled exits.")
+
+def parse_flow(text: str) -> dict | None:
+    out = {"title": "Flowchart", "nodes": [], "edges": []}
+    sec, seen = "", set()
+    for raw in (text or "").splitlines():
+        l = raw.strip().strip("`").strip()
+        if not l: continue
+        m = re.match(r'^(TITLE|FORMAT|THEME|LANES|NODES|EDGES)\s*:?\s*(.*)$', l, re.I)
+        if m:
+            k, v = m.group(1).upper(), m.group(2).strip()
+            if k == "TITLE" and v: out["title"] = re.sub(r'\*\*', '', v)[:80]
+            elif k == "FORMAT" and v.lower().split()[0:1] and v.lower().split()[0] in FLOW_FORMATS: out["format"] = v.lower().split()[0]
+            elif k == "THEME" and v.lower().split()[0:1] and v.lower().split()[0] in FLOW_THEMES: out["theme"] = v.lower().split()[0]
+            elif k == "LANES" and v: out["lanes"] = [x.strip()[:24] for x in v.split("|") if x.strip()][:6]
+            sec = k if k in ("NODES", "EDGES") else sec
+            if k in ("NODES", "EDGES") and not v: continue
+            if k not in ("NODES", "EDGES"): continue
+            l = v
+        l = re.sub(r'^[-*•]\s*', '', l)
+        e = re.match(r'^([A-Za-z0-9_]{1,6})\s*(?:->|→|>)\s*([A-Za-z0-9_]{1,6})\s*(?:\|\s*(.*))?$', l)
+        if e and sec != "NODES" or (e and "|" not in l.split(">")[0]):
+            if e: out["edges"].append({"a": e.group(1), "b": e.group(2), **({"l": e.group(3).strip()[:24]} if e.group(3) and e.group(3).strip() else {})})
+            continue
+        parts = [x.strip() for x in l.split("|")]
+        if len(parts) >= 3 and re.match(r'^[A-Za-z0-9_]{1,6}$', parts[0]) and parts[0] not in seen:
+            shp = parts[1].lower()
+            shp = {"process": "step", "action": "step", "input": "io", "output": "io", "data": "io", "document": "doc",
+                   "database": "db", "storage": "db", "subprocess": "sub", "terminal": "start", "stop": "end", "finish": "end",
+                   "begin": "start", "condition": "decision", "question": "decision", "if": "decision"}.get(shp, shp)
+            n = {"id": parts[0], "s": shp if shp in FLOW_SHAPES else "step", "t": re.sub(r'\*\*', '', parts[2])[:90]}
+            if len(parts) > 3 and parts[3] and out.get("lanes"):
+                ln = next((x for x in out["lanes"] if x.lower() == parts[3].lower()), None)
+                if ln: n["lane"] = ln
+            out["nodes"].append(n); seen.add(parts[0])
+    ids = {n["id"] for n in out["nodes"]}
+    out["edges"] = [e for e in out["edges"] if e["a"] in ids and e["b"] in ids and e["a"] != e["b"]][:120]
+    out["nodes"] = out["nodes"][:60]
+    if out.get("lanes") and not any(n.get("lane") for n in out["nodes"]): out.pop("lanes")
+    return out if len(out["nodes"]) >= 2 else None
+
+def make_flow(query: str, language: str, ctx: str = "", current: str = "", extra: str = "") -> dict | None:
+    if current:
+        system = ("You edit flowcharts. Apply the user's change to the flowchart below and keep everything else exactly the same "
+                  "(same ids where possible). Reply with the FULL updated flowchart. " + FLOW_DSL + f" Language: {language or 'English'}.")
+        user = f"Current flowchart:\n{current[:3500]}\n\nChange: {query[:600]}"
+    else:
+        system = ("You make clear, correct, exam-useful flowcharts. Follow every requirement the user states (layout, lanes, "
+                  "number of steps, level of detail, style). 6-16 nodes unless they ask otherwise. " + FLOW_DSL +
+                  f" Language: {language or 'English'}.")
+        user = query + (f"\n\nConversation so far (use its topic if the request doesn't name one):\n{ctx}" if ctx else "") + \
+               (f"\n\nBase it on this material:\n{extra[:3000]}" if extra else "")
+    try:
+        raw, _ = llm_patient([{"role": "system", "content": system}, {"role": "user", "content": user}],
+                             "chat", max_tokens=900, temperature=0.3)
+    except Exception as e:
+        print(f"[flow] {e}"); return None
+    return parse_flow(raw)
+
+class FlowRequest(BaseModel):
+    prompt: str
+    current: str = ""
+    language: str = "English"
+
+@app.post("/flowchart")
+def flowchart(req: FlowRequest):
+    q = (req.prompt or "").strip()[:600]
+    if not q: raise HTTPException(400, "empty")
+    out = make_flow(q, req.language, current=(req.current or "")[:3500])
+    if not out: raise HTTPException(503, "busy")
+    return out
+
 class MindmapRequest(BaseModel):
     topic: str
     language: str = "English"
@@ -2959,6 +3053,9 @@ def chat(req: ChatRequest):
     hist_ok = [h for h in (req.history or []) if isinstance(h, dict) and h.get("content") and h.get("role") in ("user", "assistant")]
     study_ctx = (history_digest(hist_ok[-4:]) if not has_own_topic(q) or TOPIC_REF_RE.search(q) or FOLLOWUP_RE.search(q)
                  else topic_line(hist_ok)) if hist_ok else ""
+    if FLOW_RE.search(q) and not CODEY_RE.search(q):
+        fl = make_flow(q, lang, study_ctx)
+        if fl: return _out("", "Made a flowchart.", [], flow=fl)
     if MM_RE.search(q) and not CODEY_RE.search(q):
         extra, msrc = school_material()
         mm = make_mindmap(q, lang, extra, study_ctx)
