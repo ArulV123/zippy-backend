@@ -2569,16 +2569,25 @@ def annotate_motion(sim: dict, query: str) -> None:
     if mt: tgt = float(mt.group(1))
     elif re.search(r'\b(halved|half (its|of its|the)|to half)\b', query, re.I): tgt = v0 / 2
     if tgt is not None and not (0 < tgt < v0): tgt = None
-    marks, unit = [], "m"
+    marks, unit, facts = [], "m", []
     fmt = lambda v: f"{v:.3g}" if v < 100 else f"{v:.0f}"
     if k and not k2 and not mu:
+        facts.append(f"m dv/dt = −{k:g}v, so a = −{k/m:g}v and v dv/dx = −{k/m:g}v ⇒ dv/dx = −{k/m:g} ⇒ v(x) = {v0:g} − {k/m:g}x (linear in x); "
+                     f"v(t) = {v0:g}e^(−{k/m:g}t)")
+        if tgt: facts.append(f"v = {fmt(tgt)} m/s is reached at x = {fmt(m/k*(v0-tgt))} m, at time t = {fmt(m/k*math.log(v0/tgt))} s")
+        facts.append(f"it never quite stops: v → 0 as x → {fmt(m*v0/k)} m")
         if tgt: marks.append({"x": m / k * (v0 - tgt), "label": f"v = {fmt(tgt)} m/s at x = {fmt(m / k * (v0 - tgt))} m", "short": f"v = {fmt(tgt)} m/s"})
         marks.append({"x": m * v0 / k, "label": f"v → 0 as x → {fmt(m * v0 / k)} m", "short": f"v → 0 at {fmt(m * v0 / k)} m"})
         t_need = (m / k) * math.log(v0 / tgt) if tgt else 3 * m / k
     elif k2 and not k and not mu:
+        facts.append(f"m v dv/dx = −{k2:g}v² ⇒ v(x) = {v0:g}e^(−{k2/m:g}x); v(t) = 1/(1/{v0:g} + {k2/m:g}t)")
+        if tgt: facts.append(f"v = {fmt(tgt)} m/s at x = {fmt(m/k2*math.log(v0/tgt))} m, t = {fmt(m/k2*(1/tgt-1/v0))} s")
         if tgt: marks.append({"x": m / k2 * math.log(v0 / tgt), "label": f"v = {fmt(tgt)} m/s at x = {fmt(m / k2 * math.log(v0 / tgt))} m", "short": f"v = {fmt(tgt)} m/s"})
         t_need = m / k2 * (1 / tgt - 1 / v0) if tgt else 4 * m / (k2 * v0)
     elif mu and not k and not k2:
+        facts.append(f"friction f = μmg = {fmt(mu*m*g)} N, deceleration μg = {fmt(mu*g)} m/s²")
+        if tgt: facts.append(f"v = {fmt(tgt)} m/s at x = {fmt((v0**2-tgt**2)/(2*mu*g))} m, t = {fmt((v0-tgt)/(mu*g))} s")
+        facts.append(f"stops at x = {fmt(v0**2/(2*mu*g))} m after t = {fmt(v0/(mu*g))} s")
         if tgt: marks.append({"x": (v0 ** 2 - tgt ** 2) / (2 * mu * g), "label": f"v = {fmt(tgt)} m/s at x = {fmt((v0 ** 2 - tgt ** 2) / (2 * mu * g))} m", "short": f"v = {fmt(tgt)} m/s"})
         marks.append({"x": v0 ** 2 / (2 * mu * g), "label": f"stops at x = {fmt(v0 ** 2 / (2 * mu * g))} m (t = {fmt(v0 / (mu * g))} s)", "short": f"stops at {fmt(v0 ** 2 / (2 * mu * g))} m"})
         t_need = v0 / (mu * g)
@@ -2594,6 +2603,8 @@ def annotate_motion(sim: dict, query: str) -> None:
     if rf: calc.append({"f": (f"R = {rf['drag']:g}v" if rf.get("drag") else f"R = {rf['drag2']:g}v^2"), "q": "F_" + rf["id"], "u": "N"})
     elif mu or any(x.get("mu") for x in surf): calc.append({"f": "f = \\mu mg", "q": "f", "u": "N"})
     sim["autocalc"] = calc
+    if facts: sim["facts"] = "; ".join(facts)
+    if tgt and marks: sim["key"] = fmt(marks[0]["x"])
 
 def make_scene(query: str, language: str, ctx: str = "", solution: str = "") -> dict | None:
     """A visual explanation; if the first attempt can't be used, one simpler attempt before giving up."""
@@ -2741,6 +2752,17 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
            (f"\n\n(Earlier conversation — background only; use its topic only if the question above does not name one):\n{ctx}" if ctx else "") + \
            (f"\n\nA careful worked solution (already checked). Build the visual explanation from it — same set-up, same "
             f"numbers, same final answer (only change something if it is definitely wrong):\n{solution[:5000]}" if solution else "")
+    # when the simulator can work the problem exactly, the explanation must agree with it
+    pre = auto_motion(query)
+    key = None
+    if pre:
+        tmp = {"model": "system", "system": pre}
+        try: annotate_motion(tmp, query)
+        except Exception: tmp = {}
+        if tmp.get("facts"):
+            key = tmp.get("key")
+            user += ("\n\nEXACT RESULTS worked out by the simulator (your board, steps, explain and answer MUST agree with "
+                     "these; do not confuse time with distance): " + tmp["facts"] + ".")
     # the numbers in the question must appear in the explanation; if they don't, it drifted — ask once more
     qnums = {(n.rstrip("0").rstrip(".") if "." in n else n) for n in re.findall(r'(?<![\w.])\d+(?:\.\d+)?', query)} - {"0", "1", "2"}
     d = None
@@ -2756,6 +2778,12 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
             user += "\n\nKeep it compact: 4-6 steps, short sentences, and a short 'explain'. Reply with complete JSON only."
             continue
         d = cand
+        if key and attempt == 0:
+            said = json.dumps({k_: cand.get(k_) for k_ in ("answer", "explain", "board")}, ensure_ascii=False)
+            if not re.search(r'(?<![\d.])' + re.escape(key) + r'(?!\d)', said):
+                print(f"[scene] answer disagrees with the exact result ({key}) — asking again")
+                user += f"\n\nYOUR ANSWER WAS WRONG. The correct result is x = {key} m. Redo the working so it reaches exactly this."
+                continue
         if len(qnums) < 2: break
         body = json.dumps(cand, ensure_ascii=False)
         hit = sum(1 for n in qnums if re.search(r'(?<![\d.])' + re.escape(n) + r'(?![\d])', body))
@@ -2804,6 +2832,9 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
     if not sim and kind in ("sim", "board"):            # a single body moving with a speed-dependent force / friction: build it exactly
         sysd = auto_motion(query)
         if sysd: sim = {"model": "system", "system": sysd, "vectors": sysd["vectors"]}; kind = "sim"
+    if sim and sim.get("model") == "system":
+        try: annotate_motion(sim, query)
+        except Exception as e: print(f"[scene] marks: {e}")
     def step_of(st):
         o = {"say": str(st.get("say", "")).strip()[:400], "show": str(st.get("show", "")).strip()[:16]}
         a = st.get("sim")
@@ -2871,6 +2902,14 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
         return o
     steps = [step_of(st) for st in (d.get("steps") or []) if isinstance(st, dict) and str(st.get("say", "")).strip()][:10]
     if (len(board) < 2 and not sim) or len(steps) < 2: return None
+    if sim and sim.get("model") == "system" and (sim.get("system") or {}).get("marks") and steps:
+        bid = next((b["id"] for b in sim["system"]["bodies"] if not b.get("fixed")), "B")
+        s0 = steps[0]; a0 = s0.get("sim") or {}
+        if not a0.get("until") and re.search(r'\b(given|initial|starts?|begins?|at first|v_?0|v₀|moving at|speed of)\b', s0["say"], re.I):
+            s0["sim"] = {**{k_: v_ for k_, v_ in a0.items() if k_ != "do"}, "do": "pause", "vectors": sorted(set((a0.get("vectors") or []) + ["v", "F"]))}
+            if not s0.get("show") or s0["show"] in ("", bid): s0["show"] = "v_" + bid          # zoom in on the initial velocity
+            if len(steps) > 1 and not any((st.get("sim") or {}).get("do") in ("play", "slow") or (st.get("sim") or {}).get("until") for st in steps[1:2]):
+                steps[1]["sim"] = {**(steps[1].get("sim") or {}), "until": "mark"}
     out = {"title": str(d.get("title") or "Visual explanation").strip()[:90], "kind": kind, "board": board, "steps": steps,
            "answer": str(d.get("answer") or "").strip()[:200]}
     ex = d.get("explain")
@@ -2936,9 +2975,6 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
             if auto in ("lens", "mirror"):
                 sim["params"]["type"] = "concave" if re.search(r'concave', query, re.I) else "convex"
             out["kind"] = "sim"
-    if sim and sim.get("model") == "system":
-        try: annotate_motion(sim, query)
-        except Exception as e: print(f"[scene] marks: {e}")
     if sim:
         pl = (sd or {}).get("plots") if isinstance(sd, dict) else None
         if isinstance(pl, list):
