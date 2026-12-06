@@ -2322,8 +2322,12 @@ def sanitize_system(sd: dict, query: str = "") -> dict | None:
     forces = []
     for i, f in enumerate((sd.get("forces") or [])[:6]):
         if isinstance(f, dict) and str(f.get("on")) in ids:
+            kind = str(f.get("type") or "").lower()
+            drag = _num(f.get("drag") if f.get("drag") is not None else (f.get("k") if kind in ("drag", "resistive", "viscous", "linear") else None), 0, 1e6)
+            drag2 = _num(f.get("drag2") if f.get("drag2") is not None else (f.get("k") if kind in ("quadratic", "air", "drag2") else None), 0, 1e6)
             forces.append({"id": re.sub(r'\W', '', str(f.get("id") or ("F" if not i else f"F{i+1}")))[:8] or "F", "on": str(f["on"]),
                            "fx": _num(f.get("fx"), -1e6, 1e6, 0), "fy": _num(f.get("fy"), -1e6, 1e6, 0),
+                           **({"drag": drag} if drag else {}), **({"drag2": drag2} if drag2 else {}),
                            **({"torque": _num(f.get("torque"), -1e6, 1e6, 0)} if f.get("torque") else {}),
                            **({"at": _pt(f.get("at"))} if f.get("at") and _pt(f.get("at")) else {}),
                            **({"label": str(f.get("label"))[:14]} if f.get("label") else {})})
@@ -2524,6 +2528,14 @@ def make_scene(query: str, language: str, ctx: str = "", solution: str = "") -> 
               "tension, normal reaction and friction itself; vectors ids can name one body, e.g. 'T_s', 'N_A', 'mg_B', and 'components' "
               "shows force components (along/perpendicular to a ramp). Begin on the free-body diagram (forces only), then say when it "
               "starts moving. Never draw a system with fewer bodies than the question has.\n"
+              "Speed-dependent forces: {\"id\":\"R\",\"on\":\"A\",\"drag\":8,\"label\":\"R = −8v\"} is F = −k v (drag2 is −k v|v|, air "
+              "resistance); give the body its starting velocity vx. Friction zones: split the floor into surfaces, e.g. smooth "
+              "[{\"id\":\"smooth\",\"from\":[-1,0],\"to\":[3,0],\"mu\":0},{\"id\":\"rough\",\"from\":[3,0],\"to\":[12,0],\"mu\":0.4}] — "
+              "the page draws the rough part, slows down and shows the friction force f = μmg the moment the block enters it. "
+              "Make floors long enough for the whole motion and set 'duration' to cover it (the stage fits the motion and the "
+              "camera follows a block that travels far). System events for 'until': rough (enters a rough part), stop (comes to "
+              "rest), end. Live values for 'calc': v, a, x, t, f (of the first moving body), v_<id>, a_<id>, f_<id>, N_<id>, "
+              "T_<link>, F_<force id> (e.g. F_R for R = −8v).\n"
               "For 3D problems (rolling cones/discs on an axle about a point, precession, gyroscopes and spinning tops, rods or "
               "bodies rotating about a tilted axis, angular momentum vectors in 3D, orbits in 3D) use model 'space': "
               '{"model":"space","space":{"parts":[{"id":"small","shape":"disc|ring|sphere|shell|cylinder|cone|rod|point","m":1,"r":1,"h":1,'
