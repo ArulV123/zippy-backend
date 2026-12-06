@@ -2506,6 +2506,48 @@ def _scene_manual(system: str, topic: str) -> str:
     order = [k for k, _ in _SEC_MARKS if k != "tail"]
     return head + "".join(parts[k] for k in order if k in want) + parts["tail"]
 
+_TEX_CMD = re.compile(r'\\[A-Za-z]+')
+def _board_line(t: str) -> str:
+    """A board line in LaTeX: no 'L1:' labels, and English words kept as words (\\text{…}) so spaces survive."""
+    t = re.sub(r'^\s*\(?L\d+\)?\s*[:.)\-–]\s*', '', t)
+    if "\\text" in t: return t
+    keep = []
+    def hide(m): keep.append(m.group(0)); return f"\x00{len(keep)-1}\x00"
+    u = _TEX_CMD.sub(hide, t)
+    u = re.sub(r'(?<![A-Za-z\x00])((?:[A-Za-z]{2,}[,:]?\s+)+[A-Za-z]{2,}[,:]?|[A-Za-z]{4,}[,:]?)(?![A-Za-z(])',
+               lambda m: m.group(0) if re.fullmatch(r'(sin|cos|tan|cot|sec|csc|log|ln|exp|max|min|lim)', m.group(0), re.I) else "\\text{" + m.group(0) + "}", u)
+    u = re.sub(r'(\d)\s*(kg|m/s\^?2|m/s²|m/s|km/h|cm|mm|km|m|s|N|J|W|Pa|K|°C|L|mol|rad)(?![A-Za-z^{\x00])', r'\1\\,\\text{\2}', u)
+    return re.sub(r'\x00(\d+)\x00', lambda m: keep[int(m.group(1))], u)
+
+def _numval(rx: str, q: str):
+    m = re.search(rx, q, re.I)
+    try: return float(m.group(1)) if m else None
+    except Exception: return None
+
+def auto_motion(q: str) -> dict | None:
+    """'A 2 kg block moves at 10 m/s… R = −8v' → one body on a floor with that force, exactly as stated."""
+    if not re.search(r'\b(block|particle|body|box|car|object|ball|trolley|bead|mass)\b', q, re.I): return None
+    if re.search(r'\b(pendulum|spring|pulley|incline|inclined|slope|ramp|projectile|thrown|circular|orbit)\b', q, re.I): return None
+    m = _numval(r'(\d+(?:\.\d+)?)\s*(?:kg|kilogram)', q) or 1.0
+    v0 = _numval(r'(?:speed|velocity|v_?0|u)\s*(?:of|is|=|:)?\s*(\d+(?:\.\d+)?)\s*(?:m/s|ms-?1|m\s*s\^?-1|m\s*s⁻¹)', q) \
+         or _numval(r'(\d+(?:\.\d+)?)\s*(?:m/s|ms-?1|m\s*s\^?-1|m\s*s⁻¹)', q)
+    k2 = _numval(r'[-−–]?\s*(\d+(?:\.\d+)?)\s*\*?\s*v\s*(?:\^\s*2|²)', q)
+    k = None if k2 else _numval(r'(?:=|is)\s*[-−–]?\s*(\d+(?:\.\d+)?)\s*\*?\s*v\b(?!\s*(?:\^|²))', q)
+    mu = _numval(r'(?:μ|mu|coefficient of (?:kinetic |sliding )?friction)\s*(?:=|is|of|:)?\s*(\d*\.?\d+)', q)
+    if not v0 or not (k or k2 or mu): return None
+    g = 9.8
+    if k: dur = min(10, max(2, 5 * m / k))
+    elif k2: dur = min(10, max(2, 6 * m / (k2 * v0)))
+    else: dur = min(12, max(2, v0 / (mu * g) * 1.15 + .5))
+    reach = v0 * dur * 1.3 + 2
+    forces = []
+    if k: forces.append({"id": "R", "on": "B", "fx": 0, "fy": 0, "drag": k, "label": f"R = −{k:g}v"})
+    if k2: forces.append({"id": "R", "on": "B", "fx": 0, "fy": 0, "drag2": k2, "label": f"R = −{k2:g}v²"})
+    print(f"[scene] built the motion from the question: m={m:g} v0={v0:g} k={k} k2={k2} mu={mu}")
+    return {"bodies": [{"id": "B", "shape": "box", "m": m, "x": 0, "y": 0.25, "w": 0.5, "h": 0.5, "vx": v0, "label": f"{m:g} kg"}],
+            "surfaces": [{"id": "floor", "from": [-1, 0], "to": [round(reach, 2), 0], "mu": mu or 0}], "links": [], "forces": forces,
+            "g": g, "duration": round(dur, 2), "components": False, "vectors": ["v", "F"] + (["f"] if mu else [])}
+
 def make_scene(query: str, language: str, ctx: str = "", solution: str = "") -> dict | None:
     """A visual explanation; if the first attempt can't be used, one simpler attempt before giving up."""
     sc = _make_scene(query, language, ctx, solution)
@@ -2679,7 +2721,7 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
         for part in re.split(r'"\s*,\s*"', str(x)):
             part = part.strip().strip('"').strip("$").strip()
             if part: board.append(part)
-    board = board[:10]
+    board = [_board_line(x) for x in board[:10]]
     sim = None
     sd = d.get("sim") if kind == "sim" else None
     if isinstance(sd, dict) and sd.get("model") in ("molecule", "chem", "chemistry"):
@@ -2826,11 +2868,18 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
                 if str(c.get("center")) in P: circ.append({"id": str(c.get("id") or "c")[:12], "center": str(c["center"]), "r": float(c["r"])})
             except Exception: continue
         if len(P) >= 2: out["geometry"] = {"points": P, "segments": segs, "angles": angs, "circles": circ}
+    if sim and sim.get("model") in ("pendulum", "spring", "circular", "lens", "mirror") and not re.search(
+            {"pendulum": r'pendulum|\bbob\b', "spring": r'spring|harmonic|\bshm\b', "circular": r'circular|centripetal|revolv',
+             "lens": r'\blens', "mirror": r'mirror'}[sim["model"]], query, re.I) and auto_motion(query):
+        print(f"[scene] the AI drew a {sim['model']} for a different problem — using the motion described instead"); sim = None
+    if not sim and kind in ("sim", "board"):            # a single body moving with a speed-dependent force / friction: build it exactly
+        sysd = auto_motion(query)
+        if sysd: sim = {"model": "system", "system": sysd, "vectors": sysd["vectors"]}; out["kind"] = "sim"
     if not sim and kind in ("sim", "board"):            # the question is about a moving system: show it anyway
         auto = next((m for m, rx in (("pendulum", r'pendulum|\bbob\b'), ("spring", r'\bspring|simple harmonic|\bshm\b'),
                                       ("projectile", r'projectile|thrown|launched|trajectory'), ("incline", r'inclined? plane|\bincline|block on (a|an|the) (slope|ramp)'),
                                       ("circular", r'circular motion|centripetal'), ("lens", r'\blens(es)?\b'), ("mirror", r'\bmirrors?\b'))
-                     if re.search(rx, query + " " + ctx[-300:], re.I)), None)
+                     if re.search(rx, query, re.I)), None)         # only THIS question, never an earlier topic
         if auto:
             spec = SIM_SPEC[auto]
             sim = {"model": auto, "params": {k: v[2] for k, v in spec[0].items()}, "vectors": spec[3][:1]}
