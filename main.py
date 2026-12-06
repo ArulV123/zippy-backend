@@ -1,4 +1,3 @@
-
 """
 Zippy AI backend (FastAPI) — made by Arul Vethathiri
 
@@ -1080,6 +1079,8 @@ STUDY_FORMAT = """
   > [!KEY] the one core idea          > [!TIP] a memory trick or shortcut
   > [!EXAM] what is often asked       > [!WARNING] a common mistake
 - Formulas on their own line. Units always shown.
+- NEVER draw ASCII art, text pictures, "frames" or "animations" in code blocks — the app draws real diagrams and
+  animations itself; describe the motion in words instead.
 - Finish with "## Quick recap" — 3 to 5 short bullets.
 """
 
@@ -1459,14 +1460,48 @@ def _clean_quiz(items: list) -> list[dict]:
         qs.append(one)
     return qs
 
+def _close_json(t: str) -> str:
+    """Close a JSON reply that was cut off mid-way: drop the unfinished last item, then close brackets."""
+    stack, ins, esc, last_ok = [], False, False, 0
+    for i, ch in enumerate(t):
+        if ins:
+            if esc: esc = False
+            elif ch == "\\": esc = True
+            elif ch == '"': ins = False
+            continue
+        if ch == '"': ins = True
+        elif ch in "{[": stack.append("}" if ch == "{" else "]")
+        elif ch in "}]":
+            if stack: stack.pop()
+            last_ok = i + 1
+        elif ch == ",": last_ok = i
+    cut = t[:last_ok].rstrip().rstrip(",")
+    stack, ins, esc = [], False, False
+    for ch in cut:
+        if ins:
+            if esc: esc = False
+            elif ch == "\\": esc = True
+            elif ch == '"': ins = False
+            continue
+        if ch == '"': ins = True
+        elif ch in "{[": stack.append("}" if ch == "{" else "]")
+        elif ch in "}]" and stack: stack.pop()
+    return cut + "".join(reversed(stack))
+
 def _parse_json(raw: str):
-    raw = re.sub(r"```(?:json)?|```", "", raw)
+    raw = re.sub(r"```(?:json)?|```", "", raw or "")
     a, b = raw.find("{"), raw.rfind("}")
-    if a < 0 or b <= a: return None
-    try: return json.loads(raw[a:b + 1])
-    except Exception:
-        try: return json.loads(re.sub(r',\s*([}\]])', r'\1', raw[a:b + 1]))
-        except Exception: return None
+    if a < 0: return None
+    if b > a:
+        try: return json.loads(raw[a:b + 1])
+        except Exception:
+            try: return json.loads(re.sub(r',\s*([}\]])', r'\1', raw[a:b + 1]))
+            except Exception: pass
+    try:
+        d = json.loads(_close_json(raw[a:]))                  # the reply was cut off: keep everything that finished
+        if isinstance(d, dict): print("[json] repaired a cut-off reply"); return d
+    except Exception: pass
+    return None
 
 FLASH_RE = re.compile(r'\b(fla?s?h?[\s-]?c[ar]{2}ds?|flashcard\w*|revision cards?|memory cards?|cue cards?|study cards?)\b', re.I)
 CARDS_TEXT_FORMAT = """Write ONLY the card text, no design, no HTML, no code, no tables, in EXACTLY this format:
@@ -1991,7 +2026,17 @@ def answer_key(q: str, req) -> tuple | None:
     prefs = json.dumps(req.prefs, sort_keys=True) if req.prefs else "|".join(PREF_LINE_RE.findall(req.message))
     return (re.sub(r'[\W_]+', ' ', q.lower()).strip(), (req.language or "").lower(), prefs, req.saver)
 
+_ASCII_HEAD = re.compile(r'^#{1,6}[^\n]*\b(ascii|text[- ]?(art|animation|diagram)|animation)\b[^\n]*\n+(?=```)', re.I | re.M)
+_ASCII_BLOCK = re.compile(r'```(?:text|ascii|plaintext|txt|)\s*\n(?:(?!```)[\s\S])*?\bframe\s*\d+\b(?:(?!```)[\s\S])*?```\n?', re.I)
+def _strip_ascii_art(t: str) -> str:
+    """A text answer must not contain fake 'animations' drawn with characters."""
+    if not t or "```" not in t: return t
+    t2 = _ASCII_HEAD.sub("", t)
+    t2 = _ASCII_BLOCK.sub("", t2)
+    return re.sub(r'\n{3,}', '\n\n', t2) if t2 != t else t
+
 def _out(reply="", thinking="", sources=None, **extra):
+    reply = _strip_ascii_art(reply)
     d = {"reply": reply, "thinking": thinking, "searched": bool(sources), "sources": sources or []}
     d.update(extra); return d
 
@@ -2569,11 +2614,14 @@ def make_scene(query: str, language: str, ctx: str = "", solution: str = "") -> 
     for attempt in range(2):
         try:
             raw, used = llm_patient([{"role": "system", "content": system}, {"role": "user", "content": user}],
-                                    "chat", max_tokens=2600, temperature=0.25 if not attempt else 0.15, json_mode=True)
+                                    "chat", max_tokens=4200, temperature=0.25 if not attempt else 0.15, json_mode=True)
         except Exception as e:
             print(f"[scene] {e}"); break
         cand = _parse_json(raw)
-        if not isinstance(cand, dict): continue
+        if not isinstance(cand, dict):
+            print("[scene] unreadable reply — asking for a shorter one")
+            user += "\n\nKeep it compact: 4-6 steps, short sentences, and a short 'explain'. Reply with complete JSON only."
+            continue
         d = cand
         if len(qnums) < 2: break
         body = json.dumps(cand, ensure_ascii=False)
