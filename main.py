@@ -2256,8 +2256,8 @@ def scene_wanted(q: str) -> bool:
 
 SIM_SPEC = {   # model: (parameters with safe ranges, ids you can point at, events, vectors)
     "pendulum":   ({"L": (0.1, 20, 1), "theta0": (2, 80, 20), "g": (1, 30, 9.8), "m": (0.01, 100, 1)},
-                   ["bob", "string", "pivot", "path", "mean", "extreme", "v", "mg", "T", "a", "mgsin", "mgcos"],
-                   ["extreme", "mean"], ["v", "mg", "T", "a", "mgsin", "mgcos"]),
+                   ["bob", "string", "pivot", "path", "mean", "extreme", "angle", "field", "v", "mg", "T", "a", "mgsin", "mgcos", "qE", "geff"],
+                   ["extreme", "mean"], ["v", "mg", "T", "a", "mgsin", "mgcos", "qE", "geff"]),
     "spring":     ({"k": (1, 2000, 20), "m": (0.02, 50, 0.5), "A": (0.01, 1, 0.1)},
                    ["mass", "spring", "eq", "extreme", "wall", "v", "F", "a"], ["extreme", "mean"], ["v", "F", "a"]),
     "projectile": ({"v0": (1, 120, 20), "angle": (0, 90, 45), "h0": (0, 200, 0), "g": (1, 30, 9.8)},
@@ -2347,11 +2347,13 @@ def sanitize_system(sd: dict, query: str = "") -> dict | None:
             forces.append({"id": re.sub(r'\W', '', str(f.get("id") or ("F" if not i else f"F{i+1}")))[:8] or "F", "on": str(f["on"]),
                            "fx": _num(f.get("fx"), -1e6, 1e6, 0), "fy": _num(f.get("fy"), -1e6, 1e6, 0),
                            **({"drag": drag} if drag else {}), **({"drag2": drag2} if drag2 else {}),
+                           **({"t_on": _num(f.get("t_on"), 0, 60, 0)} if f.get("t_on") is not None else {}),
+                           **({"t_off": _num(f.get("t_off", f.get("duration")), 0.01, 60, 1)} if f.get("t_off", f.get("duration")) is not None else {}),
                            **({"torque": _num(f.get("torque"), -1e6, 1e6, 0)} if f.get("torque") else {}),
                            **({"at": _pt(f.get("at"))} if f.get("at") and _pt(f.get("at")) else {}),
                            **({"label": str(f.get("label"))[:14]} if f.get("label") else {})})
     out = {"bodies": bodies, "surfaces": surfaces, "links": links, "forces": forces,
-           "g": _num(sd.get("g"), 0, 50, 9.8), "duration": _num(sd.get("duration"), 1, 12, 4),
+           "g": _num(sd.get("g"), 0, 50, 9.8), "duration": _num(sd.get("duration"), 1, 20, 4),
            "components": bool(sd.get("components")) or bool(re.search(r'\bcomponents?\b', query, re.I)),
            "vectors": [v for v in (sd.get("vectors") or ["mg", "N", "f", "T", "F"]) if isinstance(v, str) and SYS_VEC.match(v)][:12]}
     if str(sd.get("gravity") or "").lower() == "mutual": out["gravity"] = "mutual"; out["G"] = _num(sd.get("G"), 1e-6, 1e6, 1)
@@ -2524,29 +2526,154 @@ def _numval(rx: str, q: str):
     try: return float(m.group(1)) if m else None
     except Exception: return None
 
+_SUPR = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁻", "0123456789-")
+
+def _sci(txt: str):
+    """'5 x 10^5', '5×10⁵', '2e-6', '0.5' → float"""
+    t = txt.translate(_SUPR).replace("−", "-")
+    m = re.match(r'\s*(\d+(?:\.\d+)?)\s*(?:(?:x|×|\*|·)\s*10\s*\^?\s*\(?\s*([-+]?\d+)\s*\)?|e([-+]?\d+))?', t, re.I)
+    if not m: return None
+    v = float(m.group(1)); ex = m.group(2) or m.group(3)
+    return v * 10 ** int(ex) if ex else v
+
+_NUM = r'(\d+(?:\.\d+)?(?:\s*(?:x|×|\*|·)\s*10\s*\^?\s*\(?\s*[-+−]?\s*[\d⁰¹²³⁴⁵⁶⁷⁸⁹⁻]+\s*\)?|e[-+]?\d+)?)'
+
+def _fmt(v: float, d: int = 2) -> str:
+    s = f"{v:.{d}f}".rstrip("0").rstrip(".")
+    return s if s not in ("-0", "") else "0"
+
+def auto_pendulum(q: str) -> dict | None:
+    """A pendulum with a steady extra force on the bob — a charged bob in a uniform electric field, or a pendulum in an
+    accelerating car / lift. Works the result exactly and returns the scene: {'sim', 'facts', 'key', 'unit'}."""
+    if not re.search(r'\bpendulum\b|\bbob\b', q, re.I): return None
+    qq = q.translate(_SUPR)
+    L = None
+    m_ = re.search(r'length\s*(?:of\s*|is\s*|=\s*|l\s*=\s*)?' + r'(\d+(?:\.\d+)?)\s*(cm|m|meters?|metres?)\b', qq, re.I) or \
+         re.search(r'(\d+(?:\.\d+)?)\s*(cm|m|meters?|metres?)\s*(?:long|length)', qq, re.I) or \
+         re.search(r'(\d+(?:\.\d+)?)\s*(cm|m|meters?|metres?)\s*(?:long\s+)?(?:light\s+|inextensible\s+|massless\s+)*(?:string|thread|wire|cord|rod)', qq, re.I)
+    if m_: L = float(m_.group(1)) / (100 if m_.group(2).lower() == "cm" else 1)
+    if not L: return None
+    g = _numval(r'\bg\s*(?:=|is|as)\s*(\d+(?:\.\d+)?)', qq) or 9.8
+    qg = re.sub(r'\b(?:take\s+)?g\s*(?:=|is|as)\s*\d+(?:\.\d+)?', ' ', qq, flags=re.I)
+    mm = re.search(r'(?:mass\s*(?:of\s*|is\s*|=\s*)?)?(\d+(?:\.\d+)?)\s*(kg|kilograms?|grams?|gm|g)\b', qg, re.I)
+    m = float(mm.group(1)) / (1 if mm and mm.group(2).lower().startswith("k") else 1000) if mm else None
+    pi2_10 = bool(re.search(r'(?:π|pi)\s*(?:\^\s*2|²|2|\s*squared)\s*(?:=|is|as|≈)\s*10\b', q, re.I))
+    pi = 10 ** 0.5 if pi2_10 else 3.141592653589793
+    gx = gy = 0.0; field = None; facts = []
+    if re.search(r'electric|field|charge', qq, re.I):
+        cm_ = re.search(_NUM + r'\s*(micro\s*-?\s*coulombs?|μ\s*c|µ\s*c|u\s*c|nano\s*coulombs?|n\s*c\b|milli\s*coulombs?|m\s*c\b|coulombs?|c\b)', qq, re.I)
+        em_ = re.search(_NUM + r'\s*(n\s*/\s*c|v\s*/\s*m|newtons? per coulomb|volts? per met)', qq, re.I)
+        if not (cm_ and em_ and m): return None
+        u = cm_.group(2).lower().replace(" ", "")
+        qc = _sci(cm_.group(1)) * (1e-6 if u[0] in "μµu" or u.startswith("micro") else 1e-9 if u.startswith("n") else 1e-3 if u.startswith("m") and u != "mc" or u.startswith("milli") else 1e-3 if u == "mc" else 1)
+        E = _sci(em_.group(1))
+        neg = bool(re.search(r'negative(?:ly)?\s*charg|charge\s*(?:of\s*)?[-−]', qq, re.I))
+        F = qc * E; af = F / m; field = "qE"
+        vert = re.search(r'vertical|upward|downward|directed\s+(?:up|down)', qq, re.I) and not re.search(r'horizontal', qq, re.I)
+        if vert:
+            up = bool(re.search(r'upward|vertically\s+up|directed\s+up', qq, re.I)) != neg
+            gy = -af if up else af
+            facts.append(f"electric force qE = {_fmt(qc*1e6,3)}×10⁻⁶ × {_fmt(E,3)} = {_fmt(F,4)} N, {'up' if up else 'down'}wards; qE/m = {_fmt(af,3)} m/s²")
+        else:
+            gx = -af if neg else af
+            facts.append(f"electric force qE = {_fmt(F,4)} N (horizontal); weight mg = {_fmt(m*g,4)} N; qE/m = {_fmt(af,3)} m/s²")
+    elif re.search(r'\b(car|train|truck|trolley|cart|bus|vehicle|lift|elevator)\b', qq, re.I) and re.search(r'accelerat', qq, re.I):
+        a = _numval(r'(\d+(?:\.\d+)?)\s*(?:m\s*/?\s*s\s*(?:\^?\s*2|²|squared)|m\s*s\^?-2)', qg)
+        if a is None: return None
+        field = "ma"
+        if re.search(r'\b(lift|elevator)\b', qq, re.I):
+            down = bool(re.search(r'down', qq, re.I)) and not re.search(r'upward', qq, re.I)
+            gy = -a if down else a            # accelerating up: g_eff = g + a
+            facts.append(f"in the lift's frame a pseudo-force ma acts {'up' if down else 'down'}wards, so g_eff = g {'−' if down else '+'} a")
+        else:
+            gx = -a                           # the bob hangs back, opposite to the acceleration
+            facts.append(f"in the car's frame a pseudo-force ma = m × {_fmt(a)} acts backwards, so the bob hangs back")
+    else:
+        return None
+    gv = g + gy
+    if gv <= 0.05 and abs(gx) < 1e-9: return None
+    ge = (gx * gx + gv * gv) ** 0.5
+    te = math.degrees(math.atan2(abs(gx), gv)) if gx else 0.0
+    T = 2 * pi * (L / ge) ** 0.5
+    facts.append(f"effective gravity g_eff = " + (f"√(g² + ({'qE/m' if field == 'qE' else 'a'})²) = √({_fmt(g)}² + {_fmt(abs(gx),3)}²) = {_fmt(ge,3)} m/s²" if gx and not gy
+                 else f"g {'−' if gy < 0 else '+'} {_fmt(abs(gy),3)} = {_fmt(ge,3)} m/s²"))
+    if gx: facts.append(f"at equilibrium the string is tilted by θ = tan⁻¹({_fmt(abs(gx),3)}/{_fmt(gv,3)}) = {_fmt(te,1)}° from the vertical; "
+                        f"small oscillations happen about this tilted line")
+    facts.append(f"time period T = 2π√(L/g_eff) = 2π√({_fmt(L,3)}/{_fmt(ge,3)}) = {_fmt(T,2)} s" + (" (using π² = 10, so π = √10)" if pi2_10 else ""))
+    vecs = ["T", "mg", "qE"]
+    sim = {"model": "pendulum", "params": {"L": L, "g": g, "m": m or 1, "gx": round(gx, 4), "gy": round(gy, 4), "theta0": 12, "field": field, **({"pi": round(pi, 6)} if pi2_10 else {})},
+           "vectors": vecs}
+    return {"sim": sim, "facts": "; ".join(facts), "key": _fmt(T, 2), "unit": "s", "geff": ge, "theta_eq": te}
+
 def auto_motion(q: str) -> dict | None:
     """'A 2 kg block moves at 10 m/s… R = −8v' → one body on a floor with that force, exactly as stated."""
     if not re.search(r'\b(block|particle|body|box|car|object|ball|trolley|bead|mass)\b', q, re.I): return None
     if re.search(r'\b(pendulum|spring|pulley|incline|inclined|slope|ramp|projectile|thrown|circular|orbit)\b', q, re.I): return None
     m = _numval(r'(\d+(?:\.\d+)?)\s*(?:kg|kilogram)', q) or 1.0
+    q_full = q
+    q = re.sub(r'\b(?:take\s+)?g\s*(?:=|is|as)\s*\d+(?:\.\d+)?\s*(?:m\s*/?\s*s\S*)?(?:\s*squared)?', ' ', q, flags=re.I)        # g is not a speed
+    q = re.sub(r'\d+(?:\.\d+)?\s*(?:m\s*/\s*s\s*(?:\^?\s*2|²|squared)|m\s*s\^?-2|m\s*s⁻²)', ' ', q, flags=re.I)            # nor is any acceleration
     v0 = _numval(r'(?:speed|velocity|v_?0|u)\s*(?:of|is|=|:)?\s*(\d+(?:\.\d+)?)\s*(?:m/s|ms-?1|m\s*s\^?-1|m\s*s⁻¹)', q) \
          or _numval(r'(\d+(?:\.\d+)?)\s*(?:m/s|ms-?1|m\s*s\^?-1|m\s*s⁻¹)', q)
     k2 = _numval(r'[-−–]?\s*(\d+(?:\.\d+)?)\s*\*?\s*v\s*(?:\^\s*2|²)', q)
     k = None if k2 else _numval(r'(?:=|is)\s*[-−–]?\s*(\d+(?:\.\d+)?)\s*\*?\s*v\b(?!\s*(?:\^|²))', q)
     mu = _numval(r'(?:μ|mu|coefficient of (?:kinetic |sliding )?friction)\s*(?:=|is|of|:)?\s*(\d*\.?\d+)', q)
-    if not v0 or not (k or k2 or mu): return None
-    g = 9.8
-    if k: dur = min(10, max(2, 5 * m / k))
+    g = _numval(r'\bg\s*(?:=|is|as)\s*(\d+(?:\.\d+)?)', q_full) or 9.8
+    Fa = _numval(r'(?:force|push|pull|pulled|pushed)[^.]{0,40}?(?:of\s*)?(\d+(?:\.\d+)?)\s*N\b', q) or _numval(r'(\d+(?:\.\d+)?)\s*N\s+(?:horizontal\s+)?(?:force|push|pull)', q)
+    t_off = _numval(r'(?:for|during)\s*(\d+(?:\.\d+)?)\s*(?:s|sec|secs|seconds)\b', q) if Fa else None
+    if Fa and re.search(r'\b(incline|angle|degrees?|°)\b', q, re.I): Fa = None           # angled pushes: leave to the AI
+    if not v0 and not Fa: return None
+    v0 = v0 or 0.0
+    if not (k or k2 or mu or Fa): return None
+    if Fa:
+        a1 = (Fa - (mu or 0) * m * g) / m
+        if a1 <= 0: return None                                                 # it would not move: leave to the AI
+        t1 = t_off or 4.0; v1 = v0 + a1 * t1
+        dur = t1 + (v1 / (mu * g) if mu else 2) + 1.2
+    elif k: dur = min(10, max(2, 5 * m / k))
     elif k2: dur = min(10, max(2, 6 * m / (k2 * v0)))
     else: dur = min(12, max(2, v0 / (mu * g) * 1.15 + .5))
-    reach = v0 * dur * 1.3 + 2
+    dur = min(20, dur)
+    reach = max(v0, (v0 + max(0, (Fa or 0) / m) * (t_off or 4))) * dur * 1.2 + 2
     forces = []
+    if Fa: forces.append({"id": "F", "on": "B", "fx": Fa, "fy": 0, "label": f"F = {Fa:g} N", **({"t_off": t_off} if t_off else {})})
     if k: forces.append({"id": "R", "on": "B", "fx": 0, "fy": 0, "drag": k, "label": f"R = −{k:g}v"})
     if k2: forces.append({"id": "R", "on": "B", "fx": 0, "fy": 0, "drag2": k2, "label": f"R = −{k2:g}v²"})
-    print(f"[scene] built the motion from the question: m={m:g} v0={v0:g} k={k} k2={k2} mu={mu}")
+    print(f"[scene] built the motion from the question: m={m:g} v0={v0:g} k={k} k2={k2} mu={mu} F={Fa} t_off={t_off} g={g}")
     return {"bodies": [{"id": "B", "shape": "box", "m": m, "x": 0, "y": 0.25, "w": 0.5, "h": 0.5, "vx": v0, "label": f"{m:g} kg"}],
             "surfaces": [{"id": "floor", "from": [-1, 0], "to": [round(reach, 2), 0], "mu": mu or 0}], "links": [], "forces": forces,
             "g": g, "duration": round(dur, 2), "components": False, "vectors": ["v", "F"] + (["f"] if mu else [])}
+
+
+def annotate_push(sim: dict, sy: dict, b: dict, F: dict, query: str) -> None:
+    """A horizontal push (maybe for a limited time) against friction, then sliding to rest: worked out exactly."""
+    surf = sy.get("surfaces", [])
+    if not surf or len({round(x.get("mu") or 0, 6) for x in surf}) > 1 or any(abs(x["from"][1] - x["to"][1]) > 1e-6 for x in surf): return
+    m, v0, g, mu = b.get("m", 1), b.get("vx") or 0, sy.get("g", 9.8), surf[0].get("mu") or 0
+    Fx = abs(F["fx"]); fr = mu * m * g; a1 = (Fx - fr) / m
+    if a1 <= 0 and v0 <= 0: return
+    fmt = lambda v: f"{v:.4g}"
+    t1 = F.get("t_off"); facts, marks = [], []
+    facts.append(f"friction f = μmg = {mu:g}×{m:g}×{g:g} = {fmt(fr)} N; while the {Fx:g} N force acts, a = (F − f)/m = ({Fx:g} − {fmt(fr)})/{m:g} = {fmt(a1)} m/s²")
+    if t1:
+        v1 = v0 + a1 * t1; s1 = v0 * t1 + .5 * a1 * t1 * t1
+        facts.append(f"after {t1:g} s: v = {fmt(v1)} m/s and distance s₁ = {fmt(s1)} m")
+        marks.append({"x": round(s1, 4), "label": f"force removed: v = {fmt(v1)} m/s, s₁ = {fmt(s1)} m", "short": "force removed"})
+        if mu:
+            d = mu * g; s2 = v1 * v1 / (2 * d); t2 = v1 / d
+            facts.append(f"then only friction acts: deceleration μg = {fmt(d)} m/s², so it slides s₂ = v²/(2μg) = {fmt(v1)}²/(2×{fmt(d)}) = {fmt(s2)} m in {fmt(t2)} s")
+            facts.append(f"TOTAL distance = s₁ + s₂ = {fmt(s1)} + {fmt(s2)} = {fmt(s1 + s2)} m (total time {fmt(t1 + t2)} s)")
+            marks.append({"x": round(s1 + s2, 4), "label": f"comes to rest: total {fmt(s1 + s2)} m", "short": f"stops at {fmt(s1 + s2)} m"})
+            sim["key"] = fmt(s1 + s2); sy["duration"] = round(min(20, t1 + t2 + 1.3), 2)
+            far = s1 + s2
+        else: far = s1 + v1 * 2
+    else:
+        far = None
+    if marks:
+        sy["marks"] = marks
+        for f_ in surf: f_["to"][0] = max(f_["to"][0], round((far or 10) * 1.25 + 2, 2))
+    sim["facts"] = "; ".join(facts)
+    sim["autocalc"] = [{"f": "v", "q": "v", "u": "m/s"}, {"f": "x", "q": "x", "u": "m"}, {"f": "f = \\mu mg", "q": "f", "u": "N"}]
 
 def annotate_motion(sim: dict, query: str) -> None:
     """One body slowing down on a level floor: mark where the asked-for speed is reached and where it stops (worked out
@@ -2555,8 +2682,11 @@ def annotate_motion(sim: dict, query: str) -> None:
     dyn = [b for b in sy.get("bodies", []) if not b.get("fixed")]
     if len(dyn) != 1 or sy.get("links") or sy.get("gravity") == "mutual": return
     b = dyn[0]; m, v0 = b.get("m", 1), abs(b.get("vx") or 0)
-    if v0 < 1e-6 or abs(b.get("vy") or 0) > 1e-6: return
     fs = [f for f in sy.get("forces", []) if f.get("on") == b["id"]]
+    push = [f for f in fs if abs(f.get("fx") or 0) > 1e-9 and abs(f.get("fy") or 0) < 1e-9 and not f.get("drag") and not f.get("drag2")]
+    if len(push) == 1 and len(fs) == 1 and not (b.get("vy") or 0):
+        return annotate_push(sim, sy, b, push[0], query)
+    if v0 < 1e-6 or abs(b.get("vy") or 0) > 1e-6: return
     if any(abs(f.get("fx") or 0) + abs(f.get("fy") or 0) > 1e-9 for f in fs): return
     k = sum(f.get("drag") or 0 for f in fs); k2 = sum(f.get("drag2") or 0 for f in fs)
     surf = sy.get("surfaces", []); mus = {round(x.get("mu") or 0, 6) for x in surf}
@@ -2658,6 +2788,8 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
               "tension, normal reaction and friction itself; vectors ids can name one body, e.g. 'T_s', 'N_A', 'mg_B', and 'components' "
               "shows force components (along/perpendicular to a ramp). Begin on the free-body diagram (forces only), then say when it "
               "starts moving. Never draw a system with fewer bodies than the question has.\n"
+              "A force that acts only for a while (\"acts for 4 s and is then removed\"): add \"t_off\":4 (and \"t_on\" for one that "
+              "starts later) — the arrow disappears at that moment and the motion changes exactly. "
               "Speed-dependent forces: {\"id\":\"R\",\"on\":\"A\",\"drag\":8,\"label\":\"R = −8v\"} is F = −k v (drag2 is −k v|v|, air "
               "resistance); give the body its starting velocity vx. Friction zones: split the floor into surfaces, e.g. smooth "
               "[{\"id\":\"smooth\",\"from\":[-1,0],\"to\":[3,0],\"mu\":0},{\"id\":\"rough\",\"from\":[3,0],\"to\":[12,0],\"mu\":0.4}] — "
@@ -2745,8 +2877,10 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
               "question). The middle steps solve it with those exact numbers — the board shows the formula, then the numbers "
               "substituted, then the result. The last step states the final answer to exactly what was asked, with units. "
               "The animation, board, steps and answer all show the same problem. Also give \"explain\": a short written "
-              "explanation shown under the animation (markdown, 3-8 lines, maths in $..$): **Given**, **To find**, the "
-              "working with numbers, **Answer**.\n"
+              "step-by-step solution shown under the video for students who want to read it (markdown, maths in $..$): "
+              "**Given:** …, **To find:** …, then **Step 1 — <what we do>:** a plain sentence of why, then the formula and the "
+              "numbers put in; **Step 2 — …** and so on for every stage (e.g. while the force acts / after it is removed), and "
+              "**Answer:** …. Simple words, one idea per step.\n"
               "Rules: kind 'graph' for functions/equations/calculus/coordinates (include only \"graph\"); 'geometry' for "
               "shapes, angles, triangles, circles, heights and distances (include only \"geometry\", coordinates must match "
               "the given lengths and angles exactly); 'board' when a picture would not help. 'board' is always present: "
@@ -2762,8 +2896,16 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
            (f"\n\nA careful worked solution (already checked). Build the visual explanation from it — same set-up, same "
             f"numbers, same final answer (only change something if it is definitely wrong):\n{solution[:5000]}" if solution else "")
     # when the simulator can work the problem exactly, the explanation must agree with it
-    pre = auto_motion(query)
-    key = None
+    pend = auto_pendulum(query)
+    pre = None if pend else auto_motion(query)
+    key = None; key_unit = "m"
+    if pend:
+        key, key_unit = pend["key"], pend["unit"]
+        user += ("\n\nEXACT RESULTS worked out by the simulator (your board, steps, explain and answer MUST agree with these): "
+                 + pend["facts"] + ". THE PICTURE is already built: a pendulum model whose bob hangs tilted at the equilibrium angle "
+                 "and swings about it. Its parts for 'show': bob, string, pivot, path, mean (the tilted equilibrium line), extreme, angle, "
+                 "field; vectors: T, mg, qE (the extra force — electric force or pseudo-force), geff (effective gravity, dashed), v, a. "
+                 "Teach: why the bob tilts (qE and mg add to an effective weight), the equilibrium angle, then why the period uses g_eff.")
     if pre:
         tmp = {"model": "system", "system": pre}
         try: annotate_motion(tmp, query)
@@ -2771,7 +2913,7 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
         if tmp.get("facts"):
             key = tmp.get("key")
             user += ("\n\nEXACT RESULTS worked out by the simulator (your board, steps, explain and answer MUST agree with "
-                     "these; do not confuse time with distance): " + tmp["facts"] + ".")
+                     "these; do not confuse time with distance; add every stage of the motion): " + tmp["facts"] + ".")
     # the numbers in the question must appear in the explanation; if they don't, it drifted — ask once more
     qnums = {(n.rstrip("0").rstrip(".") if "." in n else n) for n in re.findall(r'(?<![\w.])\d+(?:\.\d+)?', query)} - {"0", "1", "2"}
     d = None
@@ -2791,7 +2933,7 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
             said = json.dumps({k_: cand.get(k_) for k_ in ("answer", "explain", "board")}, ensure_ascii=False)
             if not re.search(r'(?<![\d.])' + re.escape(key) + r'(?!\d)', said):
                 print(f"[scene] answer disagrees with the exact result ({key}) — asking again")
-                user += f"\n\nYOUR ANSWER WAS WRONG. The correct result is x = {key} m. Redo the working so it reaches exactly this."
+                user += f"\n\nYOUR ANSWER WAS WRONG. The correct final answer is {key} {key_unit}. Redo the working so it reaches exactly this."
                 continue
         if len(qnums) < 2: break
         body = json.dumps(cand, ensure_ascii=False)
@@ -2838,6 +2980,11 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
             {"pendulum": r'pendulum|\bbob\b', "spring": r'spring|harmonic|\bshm\b', "circular": r'circular|centripetal|revolv',
              "lens": r'\blens', "mirror": r'mirror'}[sim["model"]], query, re.I) and auto_motion(query):
         print(f"[scene] the AI drew a {sim['model']} for a different problem — using the motion described instead"); sim = None
+    if pend:                                             # exactly as the question says, whatever the AI drew
+        sim = json.loads(json.dumps(pend["sim"])); kind = "sim"
+        sim["facts"] = pend["facts"]; sim["key"] = pend["key"]
+        sim["autocalc"] = [{"f": "g_{eff}", "q": "geff", "u": "m/s²"}, {"f": "\\theta_{eq}", "q": "theta_eq", "u": "°"},
+                           {"f": "T = 2\\pi\\sqrt{L/g_{eff}}", "q": "period", "u": "s"}]
     if not sim and kind in ("sim", "board"):            # a single body moving with a speed-dependent force / friction: build it exactly
         sysd = auto_motion(query)
         if sysd: sim = {"model": "system", "system": sysd, "vectors": sysd["vectors"]}; kind = "sim"
@@ -2923,7 +3070,7 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
            "answer": str(d.get("answer") or "").strip()[:200]}
     ex = d.get("explain")
     if isinstance(ex, list): ex = "\n".join(str(x) for x in ex)
-    if isinstance(ex, str) and ex.strip(): out["explain"] = ex.strip()[:2500]
+    if isinstance(ex, str) and ex.strip(): out["explain"] = ex.strip()[:4000]
     g = d.get("graph") if kind == "graph" else None
     if isinstance(g, dict):
         def rng(v, dflt):
