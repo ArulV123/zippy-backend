@@ -2521,6 +2521,13 @@ def make_scene(query: str, language: str, ctx: str = "", solution: str = "") -> 
               "x_,y_,vx_,vy_,v_,a_,w_<body>, T_<link>), [\"theta\",\"v\"] (pendulum), [\"x\",\"v\",\"F\"] (spring), [\"y\",\"vy\"] "
               "(projectile), [\"Lz\",\"Omega\"] (space) — use them for motion-graph questions (x–t, v–t, a–t) and say "
               "\"look at the velocity–time graph\" to point at one.\n"
+              "LIVE CALCULATIONS — any sim step may add \"calc\": up to 3 formulas shown beside the motion, each with its value "
+              "worked out live by the page from the simulation: [{\"f\":\"v = \\\\sqrt{2gL(1-\\\\cos\\\\theta_0)}\",\"q\":\"v\",\"u\":\"m/s\"},"
+              "{\"f\":\"T = mg\\\\cos\\\\theta + \\\\frac{mv^2}{L}\",\"q\":\"T\",\"u\":\"N\"}]. q is a quantity the page knows: "
+              "pendulum theta, v, speed, a, at, ac, h, T, KE, PE, E, period; spring x, v, a, F, KE, PE, E, period; projectile "
+              "x, y, h, t, vx, vy, v; incline s, v, a, t; system x_/v_/a_<body>, T_<link>; fluid v, y, B, Fv; thermo P, V, T, "
+              "W, Q, U. Use them whenever a step calculates something, e.g. at the extreme position show v = 0 and T, at the "
+              "bottom show v and T. Say the result in words too.\n"
               "ANIMATED GRAPHS — for kind 'graph' every step may carry 'g' (graph actions, all timed to that step's voice): "
               "draw = a curve id (or list) that draws itself from its first point during this step (curves you draw later stay "
               "hidden until then — draw the main curve in step 1); trace = a point travels along the curve from 'from' to 'to' "
@@ -2534,6 +2541,13 @@ def make_scene(query: str, language: str, ctx: str = "", solution: str = "") -> 
               "Write the 'say' text as a teacher speaking: one idea per sentence, and name each part as you talk about it "
               "(\"the velocity\", \"gravity, mg\", \"the tension\", \"at the highest point\", \"the ray parallel to the axis\") — "
               "the page points at whatever you name, at the moment you say it.\n"
+              "EXPLAIN THE USER'S OWN QUESTION — never a different or generic example, never drift to a side topic. Step 1 says "
+              "what is given (with the user's numbers) and what we must find (or, for a 'why' question, states that exact "
+              "question). The middle steps solve it with those exact numbers — the board shows the formula, then the numbers "
+              "substituted, then the result. The last step states the final answer to exactly what was asked, with units. "
+              "The animation, board, steps and answer all show the same problem. Also give \"explain\": a short written "
+              "explanation shown under the animation (markdown, 3-8 lines, maths in $..$): **Given**, **To find**, the "
+              "working with numbers, **Answer**.\n"
               "Rules: kind 'graph' for functions/equations/calculus/coordinates (include only \"graph\"); 'geometry' for "
               "shapes, angles, triangles, circles, heights and distances (include only \"geometry\", coordinates must match "
               "the given lengths and angles exactly); 'board' when a picture would not help. 'board' is always present: "
@@ -2544,15 +2558,29 @@ def make_scene(query: str, language: str, ctx: str = "", solution: str = "") -> 
               "on a curve (the page computes y). Steps speak naturally, like a friendly teacher; maths in steps may use $..$. "
               f"Work the answer out carefully and double-check it. Language: {language or 'English'}.")
     system = _scene_manual(system, f"{query} {ctx[-600:]} {solution[:1500]}")
-    user = query + (f"\n\nConversation so far (use its topic if the request doesn't name one):\n{ctx}" if ctx else "") + \
+    user = "QUESTION TO EXPLAIN: " + query + \
+           (f"\n\n(Earlier conversation — background only; use its topic only if the question above does not name one):\n{ctx}" if ctx else "") + \
            (f"\n\nA careful worked solution (already checked). Build the visual explanation from it — same set-up, same "
             f"numbers, same final answer (only change something if it is definitely wrong):\n{solution[:5000]}" if solution else "")
-    try:
-        raw, used = llm_patient([{"role": "system", "content": system}, {"role": "user", "content": user}],
-                                "chat", max_tokens=2300, temperature=0.25, json_mode=True)
-    except Exception as e:
-        print(f"[scene] {e}"); return None
-    d = _parse_json(raw)
+    # the numbers in the question must appear in the explanation; if they don't, it drifted — ask once more
+    qnums = {(n.rstrip("0").rstrip(".") if "." in n else n) for n in re.findall(r'(?<![\w.])\d+(?:\.\d+)?', query)} - {"0", "1", "2"}
+    d = None
+    for attempt in range(2):
+        try:
+            raw, used = llm_patient([{"role": "system", "content": system}, {"role": "user", "content": user}],
+                                    "chat", max_tokens=2600, temperature=0.25 if not attempt else 0.15, json_mode=True)
+        except Exception as e:
+            print(f"[scene] {e}"); break
+        cand = _parse_json(raw)
+        if not isinstance(cand, dict): continue
+        d = cand
+        if len(qnums) < 2: break
+        body = json.dumps(cand, ensure_ascii=False)
+        hit = sum(1 for n in qnums if re.search(r'(?<![\d.])' + re.escape(n) + r'(?![\d])', body))
+        if hit >= max(1, len(qnums) // 2): break
+        print(f"[scene] drifted ({hit}/{len(qnums)} of the question's numbers used) — asking again")
+        user += ("\n\nIMPORTANT: your last answer did not solve THIS question. Use exactly these values: "
+                 + ", ".join(sorted(qnums)) + ", and answer exactly what is asked.")
     if not isinstance(d, dict): return None
     kind = d.get("kind") if d.get("kind") in ("graph", "geometry", "board", "sim") else "board"
     board = []
@@ -2616,6 +2644,16 @@ def make_scene(query: str, language: str, ctx: str = "", solution: str = "") -> 
             if a.get("until") in spec[2]: act["until"] = a["until"]
             if isinstance(a.get("vectors"), list): act["vectors"] = [v for v in a["vectors"] if v in spec[3]][:6]
             if act: o["sim"] = act
+        cl = st.get("calc")
+        if sim and isinstance(cl, list):
+            cc = []
+            for c in cl[:3]:
+                if not isinstance(c, dict) or not str(c.get("f") or "").strip(): continue
+                one = {"f": str(c["f"]).strip().strip("$")[:90]}
+                if isinstance(c.get("q"), str) and re.match(r'^[A-Za-z]{1,7}(_[A-Za-z]\w{0,11})?$', c["q"]): one["q"] = c["q"]
+                if isinstance(c.get("u"), str) and c["u"].strip(): one["u"] = c["u"].strip()[:10]
+                cc.append(one)
+            if cc: o["calc"] = cc
         ga = st.get("g")
         if kind == "graph" and isinstance(ga, dict):
             gg, sid = {}, lambda v: str(v)[:12] if isinstance(v, str) and _SCENE_IDS.match(str(v)) else None
@@ -2645,6 +2683,9 @@ def make_scene(query: str, language: str, ctx: str = "", solution: str = "") -> 
     if (len(board) < 2 and not sim) or len(steps) < 2: return None
     out = {"title": str(d.get("title") or "Visual explanation").strip()[:90], "kind": kind, "board": board, "steps": steps,
            "answer": str(d.get("answer") or "").strip()[:200]}
+    ex = d.get("explain")
+    if isinstance(ex, list): ex = "\n".join(str(x) for x in ex)
+    if isinstance(ex, str) and ex.strip(): out["explain"] = ex.strip()[:2500]
     g = d.get("graph") if kind == "graph" else None
     if isinstance(g, dict):
         def rng(v, dflt):
@@ -2780,11 +2821,15 @@ def make_mindmap(query: str, language: str, extra: str = "", ctx: str = "", expa
 FLOW_RE = re.compile(r'\b(flow ?-?charts?|flow diagrams?|process (flow|diagram|chart)|decision trees?|swim ?-?lanes?|'
                      r'workflow (diagram|chart)|algorithm (diagram|chart)|activity diagram)\b', re.I)
 FLOW_SHAPES = {"start", "end", "step", "decision", "io", "doc", "db", "sub", "note"}
-FLOW_FORMATS = {"classic", "horizontal", "swimlane", "steps", "timeline", "cycle"}
+FLOW_FORMATS = {"classic", "horizontal", "tree", "swimlane", "steps", "roadmap", "timeline", "cycle"}
 FLOW_THEMES = {"ink", "blue", "color"}
 FLOW_DSL = ("Write it in EXACTLY this format, nothing else:\n"
             "TITLE: short title\n"
-            "FORMAT: classic|horizontal|swimlane|steps|timeline|cycle   (only if the user asked for a layout; else omit)\n"
+            "FORMAT: the design that suits THIS content best (or the one the user asked for): classic (algorithms, decisions, "
+            "loops), horizontal (wide left-to-right processes), tree (decision trees, classification, if-else branching), "
+            "swimlane (several people/systems/departments), steps (short procedures), roadmap (long procedures, projects, "
+            "study plans), timeline (stages in order, history, life stages), cycle (cyclic processes: water cycle, Krebs, "
+            "life cycles)\n"
             "THEME: ink|blue|color   (only if the user asked for colours/style; else omit)\n"
             "LANES: Name 1 | Name 2   (only for swimlanes: who/what does each step)\n"
             "NODES:\n"
