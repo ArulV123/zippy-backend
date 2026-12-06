@@ -346,7 +346,8 @@ MODEL_GONE_RE = re.compile(r'model[^\n]{0,90}?(not found|does not exist|decommis
 #  CORE CALLER — tries every provider / model / key until one answers
 # ─────────────────────────────────────────────────────────────────────
 def llm(messages: list[dict], role: str = "chat", max_tokens: int = 1500, temperature: float = 0.65,
-        top_p: float = 0.9, max_attempts: int = 40, budget: float = 100.0, json_mode: bool = False) -> tuple[str, str]:
+        top_p: float = 0.9, max_attempts: int = 40, budget: float = 100.0, json_mode: bool = False,
+        reasoning: str = "") -> tuple[str, str]:
     t_end, attempts = time.time() + budget, 0
     need = len(json.dumps(messages, ensure_ascii=False)) // 3 + max_tokens      # rough token estimate
     for p in PROVIDERS:
@@ -365,6 +366,8 @@ def llm(messages: list[dict], role: str = "chat", max_tokens: int = 1500, temper
                         "temperature": temperature, "top_p": top_p}
                 if p.name == "groq" and "qwen" in mid: body["reasoning_format"] = "hidden"
                 if p.name == "pollinations": body.pop("top_p", None); body["private"] = True
+                if reasoning and p.name in ("groq", "cerebras", "openrouter") and "gpt-oss" in mid:
+                    body["reasoning_effort"] = reasoning                  # think hard on very hard problems
                 if json_mode:
                     body["response_format"] = {"type": "json_object"}
                     if p.name in ("groq", "cerebras") and "gpt-oss" in mid:
@@ -380,7 +383,7 @@ def llm(messages: list[dict], role: str = "chat", max_tokens: int = 1500, temper
                 except Exception as e:
                     print(f"[err] {p.name} / {mid}: {type(e).__name__}"); _cool(p.name, ki, mid, 20); continue
                 _note_limits(p.name, ki, mid, r.headers)
-                if json_mode and r.status_code == 400 and re.search(r'response_format|json|reasoning', r.text[:500], re.I):
+                if (json_mode or reasoning) and r.status_code == 400 and re.search(r'response_format|json|reasoning', r.text[:500], re.I):
                     body.pop("response_format", None); body.pop("reasoning_effort", None)   # model can't do JSON mode
                     try:
                         r = HTTP.post(p.base + p.chat_path, json=body, timeout=min(60, max(5, t_end - time.time())),
@@ -449,10 +452,10 @@ def horde_text(messages: list[dict], max_len: int = 400, timeout: float = 150) -
     return None
 
 
-def llm_patient(messages, role="chat", max_tokens=1500, temperature=0.65, top_p=0.9, max_wait=40.0, json_mode=False):
+def llm_patient(messages, role="chat", max_tokens=1500, temperature=0.65, top_p=0.9, max_wait=40.0, json_mode=False, reasoning=""):
     """Never gives up easily: waits for a free slot, then falls back to keyless AI Horde."""
     try:
-        return llm(messages, role, max_tokens, temperature, top_p, json_mode=json_mode)
+        return llm(messages, role, max_tokens, temperature, top_p, json_mode=json_mode, reasoning=reasoning)
     except RuntimeError as e:
         if "QUOTA_EXCEEDED" not in str(e): raise
     if role == "fast":                                  # small models busy → try the big ones before waiting
@@ -2168,9 +2171,18 @@ def scene_wanted(q: str) -> bool:
     if NOT_MATH_RE.search(q): return False
     model_word = re.search(r'\b(pendulum|oscillat\w*|swing\w*|bob|simple harmonic|shm|spring|projectile|thrown|launched|trajectory|'
                            r'free fall|inclined? plane|incline|block on|friction|circular motion|centripetal|revolv\w*|orbit\w*|'
-                           r'lens(es)?|mirrors?|ray diagram|image formation|focal length|magnification)\b', q, re.I)
-    if PHYS_RE.search(q) and ((model_word and (TEACH_RE.search(q) or SOLVE_RE.search(q) or VIS_ASK_RE.search(q) or
-                               re.search(r'\b(find|calculate|how|why|what|show|zero|maximum|minimum|draw)\b', q, re.I)))
+                           r'lens(es)?|mirrors?|ray diagram|image formation|focal length|magnification|blocks?|pulley|atwood|string|'
+                           r'tension|connected|two[- ]body|n[- ]body|three[- ]body|system of|rolling|rolls?|cylinder|disc|disk|sphere|ring|'
+                           r'rod|plank|torque|moment of inertia|angular|rotation(al)?|pivot\w*|hinged?|gravitat\w*|collision|wedge|'
+                           r'free[- ]body|fbd|components?|precess\w*|gyroscope|spinning top|\btop\b|cone|axle|3d|three[- ]dimension\w*|'
+                           r'angular momentum|rolling without slipping|'
+                           r'lone pairs?|vsepr|bond angles?|molecular (shape|geometry)|shape of|geometry of|hybridi[sz]\w*|sp[23]d?\d?|'
+                           r'dipole moments?|benzene|aromatic\w*|resonance|delocali[sz]\w*|orbitals?|d[- ]?z2|dz²|'
+                           r'bernoulli|venturi|continuity equation|torricelli|efflux|buoyan\w*|archimedes|floats?|floating|'
+                           r'viscosity|viscous|terminal velocity|stokes|isothermal|adiabatic|isobaric|isochoric|carnot|'
+                           r'piston|p-?v (diagram|graph)|first law of thermodynamics|ideal gas)\b', q, re.I)
+    if (PHYS_RE.search(q) or model_word) and ((model_word and (TEACH_RE.search(q) or SOLVE_RE.search(q) or VIS_ASK_RE.search(q) or
+                               re.search(r'\b(find|calculate|how|why|what|which|compare|show|zero|maximum|minimum|draw|true|correct|statements?|determine|evaluate|compute)\b', q, re.I)))
                               or VIS_ASK_RE.search(q)):
         return True
     if not VIS_MATH_RE.search(q): return False
@@ -2192,11 +2204,238 @@ SIM_SPEC = {   # model: (parameters with safe ranges, ids you can point at, even
                    ["object", "image", "lens", "F", "F2", "2F", "2F2", "ray1", "ray2", "ray3", "axis"], [], []),
     "mirror":     ({"f": (1, 200, 15), "u": (1, 500, 30), "h": (0.2, 50, 3)},
                    ["object", "image", "mirror", "F", "C", "P", "ray1", "ray2", "ray3", "axis"], [], []),
+    "fluid":      ({"A1": (0.1, 1000, 20), "A2": (0.1, 1000, 5), "v1": (0.01, 30, 1), "rho": (100, 20000, 1000), "H": (0.1, 30, 2),
+                    "h": (0.02, 30, 0.8), "rho_b": (10, 22000, 600), "rho_l": (100, 20000, 1000), "side": (0.02, 3, 0.4),
+                    "r": (0.05, 30, 2), "eta": (0.0003, 50, 1.5)},
+                   ["v1", "v2", "P1", "P2", "A1", "A2", "throat", "dh", "hole", "jet", "range", "h", "surface", "block", "sub",
+                    "mg", "B", "ball", "W", "Fv", "vt", "v"], ["rest", "bottom", "land"], ["v", "v1", "v2", "mg", "B", "Fv", "W"]),
+    "thermo":     ({"n": (0.01, 100, 1), "T1": (20, 5000, 300), "T2": (20, 5000, 600), "V1": (0.05, 5000, 10), "V2": (0.05, 5000, 20),
+                    "gamma": (1.05, 1.8, 1.4)},
+                   ["gas", "piston", "heat", "wall", "curve", "point", "W", "pv"], ["end"], ["W", "Q", "particles"])
 }
+
+SYS_SHAPES = {"box", "block", "circle", "disc", "cylinder", "sphere", "ring", "hoop", "shell", "rod", "plank", "beam", "point", "particle"}
+SYS_INERTIA = {"disc", "cylinder", "solid_cylinder", "sphere", "solid_sphere", "ring", "hoop", "hollow_cylinder", "shell", "hollow_sphere"}
+SYS_VEC = re.compile(r'^(mg|N|f|T|F|v|a)(_[A-Za-z]\w{0,11})?$|^components$')
+
+def _num(v, lo, hi, dflt=None):
+    try:
+        x = float(v)
+        return max(lo, min(hi, x)) if x == x else dflt
+    except Exception: return dflt
+
+def _pt(v):
+    try: return [_num(v[0], -200, 200, 0), _num(v[1], -200, 200, 0)]
+    except Exception: return None
+
+def sanitize_system(sd: dict, query: str = "") -> dict | None:
+    """Keep a model-written physical system safe and sensible: known shapes, sane numbers, links that point at real bodies."""
+    if not isinstance(sd, dict): return None
+    bodies, ids = [], set()
+    for i, b in enumerate((sd.get("bodies") or [])[:10]):
+        if not isinstance(b, dict): continue
+        bid = re.sub(r'\W', '', str(b.get("id") or f"B{i+1}"))[:8] or f"B{i+1}"
+        if not re.match(r'^[A-Za-z]', bid) or bid in ids: bid = f"B{i+1}"
+        ids.add(bid)
+        shape = str(b.get("shape") or "box").lower()
+        shape = shape if shape in SYS_SHAPES else "box"
+        o = {"id": bid, "shape": shape, "m": _num(b.get("m"), 1e-3, 1e7, 1), "x": _num(b.get("x"), -200, 200, 0), "y": _num(b.get("y"), -200, 200, 0)}
+        for k, lo, hi in (("w", .02, 50), ("h", .02, 50), ("r", .01, 50), ("L", .05, 100), ("angle", -360, 360), ("vx", -500, 500),
+                          ("vy", -500, 500), ("w0", -100, 100), ("mu", 0, 2), ("e", 0, 1)):
+            if b.get(k) is not None:
+                v = _num(b.get(k), lo, hi)
+                if v is not None: o[k] = v
+        if str(b.get("inertia") or "").lower() in SYS_INERTIA: o["inertia"] = str(b["inertia"]).lower()
+        if b.get("fixed"): o["fixed"] = True
+        if b.get("label"): o["label"] = str(b["label"])[:14]
+        bodies.append(o)
+    if not bodies: return None
+    surfaces = []
+    for i, f in enumerate((sd.get("surfaces") or [])[:8]):
+        a, b = (_pt(f.get("from")), _pt(f.get("to"))) if isinstance(f, dict) else (None, None)
+        if a and b and a != b: surfaces.append({"id": re.sub(r'\W', '', str(f.get("id") or f"s{i}"))[:10] or f"s{i}", "from": a, "to": b, "mu": _num(f.get("mu"), 0, 2, 0)})
+    links = []
+    for i, l in enumerate((sd.get("links") or [])[:12]):
+        if not isinstance(l, dict): continue
+        t = str(l.get("type") or "string").lower()
+        t = {"rope": "string", "thread": "string", "cord": "string", "hinge": "pivot", "axle": "pivot", "rigid": "rod"}.get(t, t)
+        if t not in ("string", "rod", "spring", "pulley", "pivot"): continue
+        a, b = str(l.get("a") or ""), str(l.get("b") or "")
+        a = a if a in ids else ""; b = b if b in ids else ""
+        if not a and not b: continue
+        if t == "pulley" and not (a and b and _pt(l.get("pulley"))): continue
+        o = {"id": re.sub(r'\W', '', str(l.get("id") or f"L{i+1}"))[:10] or f"L{i+1}", "type": t, "a": a or b, "b": b if a else ""}
+        for k in ("at", "atA", "atB", "pulley", "groundA", "groundB"):
+            if l.get(k) is not None and _pt(l.get(k)): o[k] = _pt(l[k])
+        for k, lo, hi in (("k", .01, 1e6), ("L0", 0, 200), ("L", 0, 200), ("r", .01, 5), ("ratio", .1, 10)):
+            if l.get(k) is not None:
+                v = _num(l.get(k), lo, hi)
+                if v is not None: o[k] = v
+        if t in ("string", "rod", "spring") and not o["b"] and not o.get("atB") and not o.get("at"): continue   # tied to nothing
+        links.append(o)
+    forces = []
+    for i, f in enumerate((sd.get("forces") or [])[:6]):
+        if isinstance(f, dict) and str(f.get("on")) in ids:
+            forces.append({"id": re.sub(r'\W', '', str(f.get("id") or ("F" if not i else f"F{i+1}")))[:8] or "F", "on": str(f["on"]),
+                           "fx": _num(f.get("fx"), -1e6, 1e6, 0), "fy": _num(f.get("fy"), -1e6, 1e6, 0),
+                           **({"torque": _num(f.get("torque"), -1e6, 1e6, 0)} if f.get("torque") else {}),
+                           **({"at": _pt(f.get("at"))} if f.get("at") and _pt(f.get("at")) else {}),
+                           **({"label": str(f.get("label"))[:14]} if f.get("label") else {})})
+    out = {"bodies": bodies, "surfaces": surfaces, "links": links, "forces": forces,
+           "g": _num(sd.get("g"), 0, 50, 9.8), "duration": _num(sd.get("duration"), 1, 12, 4),
+           "components": bool(sd.get("components")) or bool(re.search(r'\bcomponents?\b', query, re.I)),
+           "vectors": [v for v in (sd.get("vectors") or ["mg", "N", "f", "T", "F"]) if isinstance(v, str) and SYS_VEC.match(v)][:12]}
+    if str(sd.get("gravity") or "").lower() == "mutual": out["gravity"] = "mutual"; out["G"] = _num(sd.get("G"), 1e-6, 1e6, 1)
+    return out
+
+SPACE_SHAPES = {"disc", "disk", "ring", "hoop", "sphere", "shell", "cylinder", "cone", "rod", "point"}
+SPACE_VEC = re.compile(r'^(w|W|Wt|L|Lz|Lcm|Lco|vcm|tau|v)$')
+
+MOL_LAYERS = {"lp", "angle", "dipole", "bonddip", "hybrid", "labels", "kekule", "ring", "porb", "pi", "current", "length", "nodes", "axes"}
+MOL_ORBS = {"s", "px", "py", "pz", "dxy", "dyz", "dxz", "dx2-y2", "dz2", "sp", "sp2", "sp3", "sp3d", "sp3d2"}
+def sanitize_molecule(md) -> dict | None:
+    """Chemistry: the AI only names molecules; the page works out shapes, lone pairs, angles and dipoles itself."""
+    if isinstance(md, str): md = {"mols": [md]}
+    if not isinstance(md, dict): return None
+    mode = str(md.get("mode") or "").lower()
+    out = {}
+    mols = md.get("mols") or md.get("molecules") or ([md["formula"]] if md.get("formula") else [])
+    clean = []
+    for m in (mols if isinstance(mols, list) else [mols])[:3]:
+        f = m.get("formula") if isinstance(m, dict) else m
+        f = re.sub(r"[^A-Za-z0-9+\-^ ()⁺⁻₀-₉⁰¹²³⁴⁵⁶⁷⁸⁹]", "", str(f or ""))[:16].strip()
+        if f and re.match(r"^[A-Z]", f): clean.append(f)
+    if mode == "benzene" or any(re.sub(r"\s", "", f).upper() == "C6H6" for f in clean) or "benzene" in str(md.get("name", "")).lower():
+        out["mode"] = "benzene"
+    elif mode == "orbital" or md.get("orbital"):
+        o = re.sub(r"[\s_{}^]", "", str(md.get("orbital") or "pz").lower()).replace("²", "2").replace("³", "3").replace("x2y2", "x2-y2")
+        o = re.sub(r"^\d", "", o); out.update(mode="orbital", orbital=o if o in MOL_ORBS else "pz")
+    else:
+        if not clean: return None
+        out.update(mode="vsepr", mols=clean)
+        if md.get("squeeze") is False: out["squeeze"] = False
+    dflt = {"benzene": ["kekule"], "orbital": ["nodes"], "vsepr": ["lp", "angle"]}[out["mode"]]
+    v = [x for x in (md.get("vectors") or md.get("layers") or []) if isinstance(x, str) and x in MOL_LAYERS][:8]
+    out["vectors"] = v or dflt
+    return out
+
+def sanitize_space(sd: dict) -> dict | None:
+    """3D set-ups: an axisymmetric assembly on an axis through O (spinning, precessing, rolling, a heavy top) or 3D point bodies."""
+    if not isinstance(sd, dict): return None
+    mo = sd.get("motion") if isinstance(sd.get("motion"), dict) else {}
+    typ = str(mo.get("type") or "roll").lower()
+    typ = {"rolling": "roll", "precession": "precess", "gyroscope": "top", "spinning top": "top", "orbit": "nbody", "n-body": "nbody"}.get(typ, typ)
+    if typ not in ("roll", "precess", "rotate", "top", "nbody"): typ = "roll"
+    out = {"motion": {"type": typ}, "vectors": [v for v in (sd.get("vectors") or ["w", "W", "L"]) if isinstance(v, str) and SPACE_VEC.match(v)][:8]}
+    for k, lo, hi in (("spin", -500, 500), ("tilt", -89, 179), ("Omega", -100, 100), ("precession", -100, 100), ("g", 0, 50)):
+        if mo.get(k) is not None:
+            v = _num(mo.get(k), lo, hi)
+            if v is not None: out["motion"][k] = v
+    if "steady" in mo: out["motion"]["steady"] = bool(mo["steady"])
+    if isinstance(sd.get("units"), dict):
+        out["units"] = {k: str(v)[:3] for k, v in sd["units"].items() if k in ("L", "m", "w") and v}
+    if sd.get("duration") is not None: out["duration"] = _num(sd["duration"], 3, 30, 10)
+    if typ == "nbody":
+        bodies = []
+        for i, b in enumerate((sd.get("bodies") or [])[:6]):
+            if not isinstance(b, dict): continue
+            try:
+                pos = [_num(x, -1e4, 1e4, 0) for x in (b.get("pos") or [0, 0, 0])[:3]]; vel = [_num(x, -1e4, 1e4, 0) for x in (b.get("vel") or [0, 0, 0])[:3]]
+            except Exception: continue
+            if len(pos) == 3 and len(vel) == 3:
+                bodies.append({"id": re.sub(r'\W', '', str(b.get("id") or f"P{i+1}"))[:6] or f"P{i+1}", "m": _num(b.get("m"), 1e-9, 1e9, 1), "pos": pos, "vel": vel,
+                               **({"label": str(b["label"])[:12]} if b.get("label") else {})})
+        if len(bodies) < 2: return None
+        out["bodies"] = bodies; out["G"] = _num(sd.get("G"), 1e-9, 1e9, 1)
+        return out
+    parts, ids = [], set()
+    for i, q in enumerate((sd.get("parts") or [])[:8]):
+        if not isinstance(q, dict): continue
+        shape = str(q.get("shape") or "disc").lower()
+        if shape not in SPACE_SHAPES: continue
+        pid = re.sub(r'\W', '', str(q.get("id") or f"p{i+1}"))[:10] or f"p{i+1}"
+        if pid in ids: pid = f"p{i+1}"
+        ids.add(pid)
+        o = {"id": pid, "shape": shape, "m": _num(q.get("m"), 0, 1e7, 1)}
+        for k, lo, hi in (("r", .001, 1e4), ("h", .001, 1e4), ("at", -1e4, 1e4), ("from", -1e4, 1e4), ("to", -1e4, 1e4)):
+            if q.get(k) is not None:
+                v = _num(q.get(k), lo, hi)
+                if v is not None: o[k] = v
+        if q.get("label"): o["label"] = str(q["label"])[:10]
+        parts.append(o)
+    if not parts: return None
+    out["parts"] = parts
+    return out
+
+HARD_RE = re.compile(r'\b(jee ?adv\w*|advanced (exam|paper|level)|olympiad|irodov|inpho|ipho|imo|kvpy|putnam|'
+                     r'which of the following (statements? )?(is|are|is/are|is\(are\)) (true|correct|incorrect|false)|statements?\s*\(s\)|'
+                     r'is\(are\)|more than one (correct|option)|one or more (correct )?options?|hardest|toughest|legendary|tricky)\b', re.I)
+
+def is_hard(q: str) -> bool:
+    return bool(HARD_RE.search(q) or (len(q) > 320 and (SOLVE_RE.search(q) or PHYS_RE.search(q))))
+
+def careful_solve(query: str, language: str, ctx: str = "") -> str:
+    """Very hard problems: the strongest reasoning model, thinking long, checking every option."""
+    system = ("You are an expert physics and mathematics olympiad coach. Solve the problem rigorously and correctly.\n"
+              "1. State the set-up and your interpretation; if the problem refers to a figure or is ambiguous, say which "
+              "interpretation you use (and the standard exam interpretation if it differs).\n"
+              "2. Write the governing laws/equations, then derive step by step with clear algebra.\n"
+              "3. Check units, limiting cases and signs; recompute any number you state.\n"
+              "4. For multiple-choice / multiple-correct questions, evaluate EVERY option on its own line as ✅ True or ❌ False "
+              "with the reason.\n"
+              "5. If an exact treatment differs from the usual exam approximation, give both and say which the exam intends.\n"
+              "Use LaTeX in $..$ / $$..$$. End with a line: **Final answer:** ….\n"
+              f"Write in {language or 'English'}.")
+    user = query + (f"\n\n(Conversation so far, for context: {ctx})" if ctx else "")
+    try:
+        out, used = llm_patient([{"role": "system", "content": system}, {"role": "user", "content": user}],
+                                "chat", max_tokens=6000, temperature=0.2, reasoning="high")
+        print(f"[hard] solved via {used}")
+        return re.sub(r'<think>[\s\S]*?</think>', '', out or "").strip()
+    except Exception as e:
+        print(f"[hard] {e}"); return ""
 
 _SCENE_IDS = re.compile(r'^[A-Za-z][\w]{0,11}$')
 
-def make_scene(query: str, language: str, ctx: str = "") -> dict | None:
+# The scene manual is long; each question only needs the parts for its topic (saves most of the input tokens).
+_SEC_MARKS = [("sim", "Use kind 'sim'"), ("system", "For anything with SEVERAL bodies"), ("space", "For 3D problems"),
+              ("chem", "CHEMISTRY"), ("fluid", "FLUIDS:"), ("thermo", "THERMODYNAMICS:"), ("plots", "Any 'sim' may add"),
+              ("ganim", "ANIMATED GRAPHS"), ("tail", "Write the 'say' text")]
+_SEC_RE = {
+    "system": r"\b(blocks?|pulley|atwood|string|tension|connected|two[- ]body|n[- ]body|three[- ]body|system of|rolling|rolls?|cylinder|"
+              r"disc|disk|sphere|ring|rod|plank|torque|moment of inertia|rotation\w*|pivot\w*|hinge\w*|gravitat\w*|collision|wedge|"
+              r"free[- ]body|fbd|components?|orbit\w*|planets?)\b",
+    "space": r"\b(precess\w*|gyroscope|spinning top|top|cone|axle|3d|three[- ]dimension\w*|angular momentum|"
+             r"rolling without slipping|jee ?adv\w*)\b",
+    "chem": r"\b(lone pairs?|vsepr|bond angles?|molecul\w*|shape of|geometry of|hybridi[sz]\w*|sp[23]d?\d?|dipole|benzene|aromatic\w*|"
+            r"resonance|delocali[sz]\w*|orbitals?|d[- ]?z2|chemi\w*|covalent|ionic|[A-Z][a-z]?\d?[A-Z][a-z]?\d)\b",
+    "fluid": r"\b(bernoulli|venturi|continuity|torricelli|efflux|buoyan\w*|archimedes|floats?|floating|viscosity|viscous|terminal velocity|"
+             r"stokes|fluids?|liquid|density)\b",
+    "thermo": r"\b(isothermal|adiabatic|isobaric|isochoric|carnot|piston|p-?v|thermodynamic\w*|ideal gas|heat engine|first law|"
+              r"internal energy|work done by (the )?gas|entropy)\b",
+    "sim": r"\b(pendulum|oscillat\w*|swing\w*|simple harmonic|shm|spring|projectile|thrown|launched|trajectory|free fall|incline\w*|"
+           r"friction|circular motion|centripetal|lens(es)?|mirrors?|ray diagram|image formation|focal|magnification|"
+           r"force|motion|physics)\b",
+    "ganim": r"\b(graph|plot|curve|function|slope|gradient|rate|derivative|differentiat\w*|integra\w*|maxim\w*|minim\w*|tangent|"
+             r"increasing|decreasing|concav\w*|roots?|zeros? of|equation|kinetics|titration|versus|against time|[xvat][-–]t)\b",
+}
+def _scene_manual(system: str, topic: str) -> str:
+    idx = [(k, system.find(m)) for k, m in _SEC_MARKS]
+    if any(i < 0 for _, i in idx) or [i for _, i in idx] != sorted(i for _, i in idx): return system   # manual changed: send it whole
+    head, parts = system[:idx[0][1]], {}
+    for j, (k, i) in enumerate(idx):
+        parts[k] = system[i: idx[j + 1][1] if j + 1 < len(idx) else len(system)]
+    want = {k for k, rx in _SEC_RE.items() if re.search(rx, topic, re.I)}
+    if "space" in want and not re.search(r"\b(top|cone|axle|3d|precess\w*|gyroscope|angular momentum|rolling without slipping|jee ?adv\w*)\b", topic, re.I):
+        want.discard("space")
+    sims = want & {"sim", "system", "space", "chem", "fluid", "thermo"}
+    if sims: want |= {"sim", "plots"}                                  # the basic sim rules every model relies on
+    else: want.add("ganim")                                            # plain maths: the animated graph tools
+    if "space" in want: want.add("system")
+    order = [k for k, _ in _SEC_MARKS if k != "tail"]
+    return head + "".join(parts[k] for k in order if k in want) + parts["tail"]
+
+def make_scene(query: str, language: str, ctx: str = "", solution: str = "") -> dict | None:
     system = (f"You are an excellent maths teacher making a short animated visual explanation. Today is {today_str()}.\n"
               "Reply with ONLY JSON:\n"
               '{"title":"short title","kind":"graph|geometry|board",'
@@ -2208,7 +2447,9 @@ def make_scene(query: str, language: str, ctx: str = "") -> dict | None:
               '"sim":{"model":"pendulum","params":{"L":1,"theta0":20},"vectors":["v"]},'
               '"board":["LaTeX line 1","LaTeX line 2"],'
               '"steps":[{"say":"one or two short spoken sentences","show":"id to point at",'
-              '"sim":{"do":"play|slow|pause|reset","rate":0.3,"until":"extreme","vectors":["v","mg"]}}],'
+              '"sim":{"do":"play|slow|pause|reset","rate":0.3,"until":"extreme","vectors":["v","mg"]},'
+              '"g":{"draw":"f","trace":{"fn":"f","from":-2,"to":3,"slow_at":0,"tangent":true,"speed":"slow"},'
+              '"tangent":{"fn":"f","at":1},"values":{"fn":"f","xs":[0,1,2,3]},"zoom":[0.5,1.5]}}],'
               '"answer":"final answer"}\n'
               "Use kind 'sim' (include only \"sim\") for motion, forces and optics. Models, their params, ids and events: "
               "pendulum{L m,theta0 deg,g} ids bob,string,pivot,path,mean,extreme, vectors v,mg,T,a,mgsin,mgcos, events extreme,mean; "
@@ -2220,7 +2461,79 @@ def make_scene(query: str, language: str, ctx: str = "") -> dict | None:
               "(f and u as positive distances; the page applies the sign convention). The page computes the motion exactly. "
               "Steps control it: first let it run ('play') while introducing; to explain a moment use {\"do\":\"slow\",\"until\":event} "
               "and point 'show' at the part (it pauses there, zooms and circles it); turn on the vectors that prove the point; "
-              "finish with {\"do\":\"play\"} and show '' to zoom out. A vector of length zero is drawn as '= 0'.\n"
+              "finish with {\"do\":\"play\"} and show '' to zoom out. A vector of length zero is drawn as '= 0'. "
+              "For anything with SEVERAL bodies, strings, pulleys, springs between bodies, rotation/rolling, rods, torques, collisions or "
+              "orbits use model 'system' and describe the real set-up (metres, kg, N, y up): "
+              '{"model":"system","system":{"bodies":[{"id":"A","shape":"box|circle|rod|point","m":2,"x":0,"y":0.25,"w":0.5,"h":0.5,"r":0.2,"L":1,'
+              '"angle":0,"inertia":"disc|sphere|ring|shell","label":"m_1","fixed":false,"vx":0,"vy":0,"w0":0}],'
+              '"surfaces":[{"id":"floor","from":[-3,0],"to":[3,0],"mu":0}],'
+              '"links":[{"id":"s","type":"string|rod|spring|pulley|pivot","a":"A","b":"B","pulley":[2,0.25],"r":0.12,"at":[0,1],"atA":[x,y],"atB":[x,y],"k":100,"L0":1}],'
+              '"forces":[{"id":"F","on":"A","fx":10,"fy":0,"label":"F = 10 N"}],"vectors":["mg","N","f","T","F","a"],"components":false,'
+              '"gravity":"normal|mutual","G":1,"duration":4}}. '
+              "Rules: a block resting on a surface has its centre exactly half its height above it (on a ramp from (0,0) at angle θ, a block "
+              "of height h at distance d along it sits at (d cosθ − (h/2) sinθ, d sinθ + (h/2) cosθ) with angle θ); a pulley sits at the "
+              "table corner level with the block's centre, hanging blocks directly below the pulley's side; pivot = a fixed hinge at 'at'; "
+              "rolling bodies are circles with the right inertia (solid cylinder 'disc', solid sphere 'sphere', ring 'ring') and enough "
+              "friction to roll; gravity 'mutual' for planets/n-body with starting velocities. The page simulates it exactly and measures "
+              "tension, normal reaction and friction itself; vectors ids can name one body, e.g. 'T_s', 'N_A', 'mg_B', and 'components' "
+              "shows force components (along/perpendicular to a ramp). Begin on the free-body diagram (forces only), then say when it "
+              "starts moving. Never draw a system with fewer bodies than the question has.\n"
+              "For 3D problems (rolling cones/discs on an axle about a point, precession, gyroscopes and spinning tops, rods or "
+              "bodies rotating about a tilted axis, angular momentum vectors in 3D, orbits in 3D) use model 'space': "
+              '{"model":"space","space":{"parts":[{"id":"small","shape":"disc|ring|sphere|shell|cylinder|cone|rod|point","m":1,"r":1,"h":1,'
+              '"at":4.9,"from":0,"to":9.8,"label":"m"}],"motion":{"type":"roll|precess|rotate|top|nbody","spin":1,"tilt":30,"Omega":1,'
+              '"steady":true},"units":{"L":"a","m":"m","w":"ω"},"vectors":["w","W","Wt","L","Lz","Lcm","Lco","vcm","tau"]}}. '
+              "Every part sits on ONE axis through the fixed point O: 'at' = distance of its centre (a cone's apex) from O along "
+              "the axis; a rod runs 'from'..'to'. 'roll' = rolls on the floor without slipping about O (the page finds the tilt "
+              "and Ω = ω sin θ itself); 'precess'/'rotate' = set tilt (degrees above the floor) and Ω about the vertical, 'spin' "
+              "about the axis; 'top' = heavy top (tilt from the vertical, spin; steady:false shows nutation); 'nbody' = "
+              "{\"bodies\":[{\"m\",\"pos\":[x,y,z],\"vel\":[x,y,z]}],\"G\"}. Use units 1 for symbols (a=1, m=1, ω=1) and give "
+              "'units' so the page reports results as multiples like '8.5 m a² ω'. The page computes Ω, ω, L, L_z, L_cm "
+              "exactly; ids to point at: w (spin), W (Ω), Wt (net ω), L, Lz, Lcm, Lco (L of the CM about O), vcm, tau, cm, O, "
+              "c_<part> (its contact point), and each part's id.\n"
+              "CHEMISTRY — molecular shapes, VSEPR, lone pairs, bond angles, hybridisation, dipole moments, resonance, benzene/"
+              "aromaticity, atomic and hybrid orbitals: use model 'molecule'. Only NAME the molecules — the page computes the "
+              "geometry, lone pairs, measured bond angles and dipoles itself: "
+              '{"model":"molecule","molecule":{"mols":["CH4","NH3","H2O"],"vectors":["lp","angle"]}} (1–3 formulas, ions like '
+              '"NH4+", "SO4^2-"; several = side by side, the lone pairs visibly squeeze the bond angle 109.5° → 107° → 104.5°), '
+              '{"model":"molecule","molecule":{"mode":"benzene","vectors":["kekule"]}}, or '
+              '{"model":"molecule","molecule":{"mode":"orbital","orbital":"s|px|py|pz|dxy|dyz|dxz|dx2-y2|dz2|sp|sp2|sp3|sp3d|sp3d2"}}. '
+              "Layers ('vectors', also per step): lp (lone pairs), angle, dipole (net μ), bonddip, hybrid; benzene: kekule "
+              "(the two resonance structures), ring (the inner circle), porb (p orbitals), pi (π clouds above and below), "
+              "current (electrons circulating — only in an applied magnetic field, the ring current), length; orbital: nodes. "
+              "Step 'sim' may use {\"until\":\"squeezed\"} to stop when the lone pairs have squeezed the angle. Be chemically exact: "
+              "lone-pair repulsion lp–lp > lp–bp > bp–bp; Drago's rule for PH3/H2S (~90–93°, almost pure p); benzene's circle means "
+              "the 6 π electrons are delocalised over all six carbons — the double bonds do NOT flip back and forth and nothing "
+              "spins; the resonance structures are imaginary limits of one real hybrid with all C–C = 139 pm; the electrons only "
+              "circulate (ring current) when a magnetic field is applied, which is why benzene's protons appear downfield (~7.3 ppm) "
+              "in NMR. Use 'board' or 'graph' kinds for other chemistry (reaction mechanisms, equilibria, kinetics graphs, "
+              "electrochemistry, titration curves, energy-profile diagrams, MO diagrams).\n"
+              "FLUIDS: model 'fluid' with params.setup = 'pipe' (continuity + Bernoulli, Venturi: A1, A2 in cm², v1 m/s, rho), "
+              "'tank' (Torricelli efflux: H water height, h hole depth below surface, m), 'buoyancy' (floating/sinking block: "
+              "side m, rho_b, rho_l) or 'viscous' (Stokes' law, terminal velocity: r mm, rho_b sphere density, rho_l, eta Pa·s). "
+              "The page computes v2, P1−P2 and the manometer Δh, √(2gh) and the range, the submerged fraction, and v_t exactly. "
+              "ids: v1, v2, P1, P2, A1, A2, throat, dh, hole, jet, range, h, surface, block, sub, mg, B, ball, W, Fv, vt.\n"
+              "THERMODYNAMICS: model 'thermo' with params {process: isothermal|adiabatic|isobaric|isochoric|carnot, n (mol), "
+              "T1 (K), V1, V2 (L), T2 (K: the final temperature for isochoric, the cold reservoir for carnot), gamma}. A piston "
+              "and gas run next to a live P–V diagram; the page computes P, T, W (shaded area), Q and ΔU exactly. ids: gas, "
+              "piston, heat, wall, curve, point, W. Suggest plots like [\"T\",\"W\"] when useful.\n"
+              "Any 'sim' may add \"plots\": up to 3 quantities drawn live against time, e.g. [\"x_A\",\"v_A\",\"a_A\"] (system: "
+              "x_,y_,vx_,vy_,v_,a_,w_<body>, T_<link>), [\"theta\",\"v\"] (pendulum), [\"x\",\"v\",\"F\"] (spring), [\"y\",\"vy\"] "
+              "(projectile), [\"Lz\",\"Omega\"] (space) — use them for motion-graph questions (x–t, v–t, a–t) and say "
+              "\"look at the velocity–time graph\" to point at one.\n"
+              "ANIMATED GRAPHS — for kind 'graph' every step may carry 'g' (graph actions, all timed to that step's voice): "
+              "draw = a curve id (or list) that draws itself from its first point during this step (curves you draw later stay "
+              "hidden until then — draw the main curve in step 1); trace = a point travels along the curve from 'from' to 'to' "
+              "showing live x and y (tangent:true also shows the moving tangent and its slope — use it for rate of change, "
+              "increasing/decreasing, maxima/minima, concavity; slow_at = the x where it slows down, e.g. a turning point); "
+              "tangent = the tangent and slope at one x; values = put in several x values one by one, each point labelled "
+              "(x, y) with a small x/y table filling up (use it to show HOW y changes, e.g. y = x² at x = 0, 1, 2, 3); "
+              "zoom = [xa, xb] zooms the camera onto that part (e.g. near a root or a turning point). Use them generously so "
+              "the graph explains itself while the voice speaks, and make each step's words describe exactly what is moving. "
+              "The page computes every y and slope exactly, so just give x positions.\n"
+              "Write the 'say' text as a teacher speaking: one idea per sentence, and name each part as you talk about it "
+              "(\"the velocity\", \"gravity, mg\", \"the tension\", \"at the highest point\", \"the ray parallel to the axis\") — "
+              "the page points at whatever you name, at the moment you say it.\n"
               "Rules: kind 'graph' for functions/equations/calculus/coordinates (include only \"graph\"); 'geometry' for "
               "shapes, angles, triangles, circles, heights and distances (include only \"geometry\", coordinates must match "
               "the given lengths and angles exactly); 'board' when a picture would not help. 'board' is always present: "
@@ -2230,30 +2543,71 @@ def make_scene(query: str, language: str, ctx: str = "") -> dict | None:
               "log(), abs(), exp(), pi, e — never LaTeX. Pick axis ranges that show the important part. Use 'on' for points "
               "on a curve (the page computes y). Steps speak naturally, like a friendly teacher; maths in steps may use $..$. "
               f"Work the answer out carefully and double-check it. Language: {language or 'English'}.")
-    user = query + (f"\n\nConversation so far (use its topic if the request doesn't name one):\n{ctx}" if ctx else "")
+    system = _scene_manual(system, f"{query} {ctx[-600:]} {solution[:1500]}")
+    user = query + (f"\n\nConversation so far (use its topic if the request doesn't name one):\n{ctx}" if ctx else "") + \
+           (f"\n\nA careful worked solution (already checked). Build the visual explanation from it — same set-up, same "
+            f"numbers, same final answer (only change something if it is definitely wrong):\n{solution[:5000]}" if solution else "")
     try:
         raw, used = llm_patient([{"role": "system", "content": system}, {"role": "user", "content": user}],
-                                "chat", max_tokens=1600, temperature=0.25, json_mode=True)
+                                "chat", max_tokens=2300, temperature=0.25, json_mode=True)
     except Exception as e:
         print(f"[scene] {e}"); return None
     d = _parse_json(raw)
     if not isinstance(d, dict): return None
     kind = d.get("kind") if d.get("kind") in ("graph", "geometry", "board", "sim") else "board"
-    board = [str(x).strip().strip("$").strip() for x in (d.get("board") or []) if str(x).strip()][:10]
+    board = []
+    for x in (d.get("board") or []):
+        for part in re.split(r'"\s*,\s*"', str(x)):
+            part = part.strip().strip('"').strip("$").strip()
+            if part: board.append(part)
+    board = board[:10]
     sim = None
     sd = d.get("sim") if kind == "sim" else None
-    if isinstance(sd, dict) and sd.get("model") in SIM_SPEC:
+    if isinstance(sd, dict) and sd.get("model") in ("molecule", "chem", "chemistry"):
+        md = sanitize_molecule(sd.get("molecule") or sd)
+        if md: sim = {"model": "molecule", "molecule": md, "vectors": md["vectors"]}
+    elif isinstance(sd, dict) and sd.get("model") == "space":
+        spd = sanitize_space(sd.get("space") or sd)
+        if spd: sim = {"model": "space", "space": spd, "vectors": spd["vectors"]}
+    elif isinstance(sd, dict) and sd.get("model") == "system":
+        sysd = sanitize_system(sd.get("system") or sd, query)
+        if sysd: sim = {"model": "system", "system": sysd, "vectors": sysd["vectors"]}
+    elif isinstance(sd, dict) and sd.get("model") in SIM_SPEC:
         spec = SIM_SPEC[sd["model"]]; prm = {}
         for k, (lo, hi, dflt) in spec[0].items():
             try: prm[k] = max(lo, min(hi, float((sd.get("params") or {}).get(k, dflt))))
             except Exception: prm[k] = dflt
         if sd["model"] in ("lens", "mirror"):
             prm["type"] = "concave" if "concave" in str((sd.get("params") or {}).get("type", "")).lower() else "convex"
+        if sd["model"] == "fluid":
+            st = str((sd.get("params") or {}).get("setup") or sd.get("setup") or "pipe").lower()
+            prm["setup"] = next((k for k, w in (("tank", "tank|torricelli|efflux|hole"), ("buoyancy", "buoy|float|archimedes"),
+                                                ("viscous", "viscous|stokes|terminal"), ("pipe", "pipe|venturi|bernoulli|continuity")) if re.search(w, st)), "pipe")
+        if sd["model"] == "thermo":
+            pr = str((sd.get("params") or {}).get("process") or sd.get("process") or "isothermal").lower()
+            prm["process"] = next((k for k in ("isothermal", "adiabatic", "isobaric", "isochoric", "carnot") if k[:5] in pr), "carnot" if "cycle" in pr else "isothermal")
         sim = {"model": sd["model"], "params": prm, "vectors": [v for v in (sd.get("vectors") or []) if v in spec[3]][:6]}
     def step_of(st):
         o = {"say": str(st.get("say", "")).strip()[:400], "show": str(st.get("show", "")).strip()[:16]}
         a = st.get("sim")
-        if sim and isinstance(a, dict):
+        if sim and sim["model"] == "molecule" and isinstance(a, dict):
+            act = {k: a[k] for k in ("do",) if a.get(k) in ("play", "slow", "pause", "reset")}
+            if a.get("rate") is not None: act["rate"] = _num(a["rate"], .05, 3, 1)
+            if a.get("until") in ("squeezed", "flip"): act["until"] = a["until"]
+            if isinstance(a.get("vectors"), list): act["vectors"] = [v for v in a["vectors"] if v in MOL_LAYERS][:8]
+            if act: o["sim"] = act
+        elif sim and sim["model"] == "space" and isinstance(a, dict):
+            act = {k: a[k] for k in ("do",) if a.get(k) in ("play", "slow", "pause", "reset")}
+            if a.get("rate") is not None: act["rate"] = _num(a["rate"], .05, 3, 1)
+            if a.get("until") == "turn": act["until"] = "turn"
+            if isinstance(a.get("vectors"), list): act["vectors"] = [v for v in a["vectors"] if isinstance(v, str) and SPACE_VEC.match(v)][:8]
+            if act: o["sim"] = act
+        elif sim and sim["model"] == "system" and isinstance(a, dict):
+            act = {k: a[k] for k in ("do",) if a.get(k) in ("play", "slow", "pause", "reset")}
+            if a.get("rate") is not None: act["rate"] = _num(a["rate"], .05, 3, 1)
+            if isinstance(a.get("vectors"), list): act["vectors"] = [v for v in a["vectors"] if isinstance(v, str) and SYS_VEC.match(v)][:12]
+            if act: o["sim"] = act
+        elif sim and isinstance(a, dict):
             spec = SIM_SPEC[sim["model"]]; act = {}
             if a.get("do") in ("play", "slow", "pause", "reset"): act["do"] = a["do"]
             try:
@@ -2262,6 +2616,30 @@ def make_scene(query: str, language: str, ctx: str = "") -> dict | None:
             if a.get("until") in spec[2]: act["until"] = a["until"]
             if isinstance(a.get("vectors"), list): act["vectors"] = [v for v in a["vectors"] if v in spec[3]][:6]
             if act: o["sim"] = act
+        ga = st.get("g")
+        if kind == "graph" and isinstance(ga, dict):
+            gg, sid = {}, lambda v: str(v)[:12] if isinstance(v, str) and _SCENE_IDS.match(str(v)) else None
+            dr = ga.get("draw")
+            dr = [sid(x) for x in (dr if isinstance(dr, list) else [dr])] if dr else []
+            if [x for x in dr if x]: gg["draw"] = [x for x in dr if x][:4]
+            num = lambda v: float(v) if isinstance(v, (int, float)) and math.isfinite(v) else None
+            tr = ga.get("trace")
+            if isinstance(tr, dict):
+                t = {"fn": sid(tr.get("fn")) or "f"}
+                for k in ("from", "to", "slow_at"):
+                    if num(tr.get(k)) is not None: t[k] = num(tr[k])
+                if tr.get("tangent"): t["tangent"] = True
+                if tr.get("speed") == "slow": t["speed"] = "slow"
+                gg["trace"] = t
+            tg = ga.get("tangent")
+            if isinstance(tg, dict) and num(tg.get("at")) is not None: gg["tangent"] = {"fn": sid(tg.get("fn")) or "f", "at": num(tg["at"])}
+            vl = ga.get("values")
+            if isinstance(vl, dict) and isinstance(vl.get("xs"), list):
+                xs = [num(x) for x in vl["xs"] if num(x) is not None][:8]
+                if xs: gg["values"] = {"fn": sid(vl.get("fn")) or "f", "xs": xs}
+            zm = ga.get("zoom")
+            if isinstance(zm, list) and len(zm) == 2 and all(num(x) is not None for x in zm) and zm[0] < zm[1]: gg["zoom"] = [num(zm[0]), num(zm[1])]
+            if gg: o["g"] = gg
         return o
     steps = [step_of(st) for st in (d.get("steps") or []) if isinstance(st, dict) and str(st.get("say", "")).strip()][:10]
     if (len(board) < 2 and not sim) or len(steps) < 2: return None
@@ -2316,7 +2694,22 @@ def make_scene(query: str, language: str, ctx: str = "") -> dict | None:
                 if str(c.get("center")) in P: circ.append({"id": str(c.get("id") or "c")[:12], "center": str(c["center"]), "r": float(c["r"])})
             except Exception: continue
         if len(P) >= 2: out["geometry"] = {"points": P, "segments": segs, "angles": angs, "circles": circ}
-    if sim: out["sim"] = sim
+    if not sim and kind in ("sim", "board"):            # the question is about a moving system: show it anyway
+        auto = next((m for m, rx in (("pendulum", r'pendulum|\bbob\b'), ("spring", r'\bspring|simple harmonic|\bshm\b'),
+                                      ("projectile", r'projectile|thrown|launched|trajectory'), ("incline", r'inclined? plane|\bincline|block on (a|an|the) (slope|ramp)'),
+                                      ("circular", r'circular motion|centripetal'), ("lens", r'\blens(es)?\b'), ("mirror", r'\bmirrors?\b'))
+                     if re.search(rx, query + " " + ctx[-300:], re.I)), None)
+        if auto:
+            spec = SIM_SPEC[auto]
+            sim = {"model": auto, "params": {k: v[2] for k, v in spec[0].items()}, "vectors": spec[3][:1]}
+            if auto in ("lens", "mirror"):
+                sim["params"]["type"] = "concave" if re.search(r'concave', query, re.I) else "convex"
+            out["kind"] = "sim"
+    if sim:
+        pl = (sd or {}).get("plots") if isinstance(sd, dict) else None
+        if isinstance(pl, list):
+            sim["plots"] = [x for x in pl if isinstance(x, str) and re.match(r'^[A-Za-z]{1,6}(_[A-Za-z]\w{0,11})?$', x)][:3]
+        out["sim"] = sim
     elif kind == "sim": out["kind"] = "board"
     if out["kind"] not in ("board", "sim") and "graph" not in out and "geometry" not in out: out["kind"] = "board"
     print(f"[scene] {out['kind']} · {len(steps)} steps via {used}")
@@ -2586,7 +2979,18 @@ def chat(req: ChatRequest):
         # builders busy → plain text in a fixed format below; the page turns it into the quiz / cards
         if not memory and study_ctx: memory = study_ctx
 
-    if not req.images and "ATTACHED FILE CONTENT" not in req.message and not quiz_wanted and not cards_wanted and scene_wanted(q if has_own_topic(q) and "Visual explanation" not in study_ctx else (q + " " + study_ctx)):
+    plain_q = not req.images and "ATTACHED FILE CONTENT" not in req.message and not quiz_wanted and not cards_wanted
+    visual = plain_q and scene_wanted(q if has_own_topic(q) and "Visual explanation" not in study_ctx else (q + " " + study_ctx))
+    if plain_q and is_hard(q):                       # very hard: think carefully first, then draw from the checked solution
+        sol = careful_solve(q, lang, study_ctx)
+        if sol and visual:
+            sc = make_scene(q, lang, study_ctx, solution=sol)
+            if sc:
+                sc["solution"] = sol[:9000]
+                return _out("", "Solved carefully, then made a visual explanation.", [], scene=sc)
+        if sol:
+            return _out(sol, "Solved with careful reasoning.", [], study=True, steps=False)
+    if visual:
         sc = make_scene(q, lang, study_ctx)
         if sc: return _out("", "Made a visual explanation.", [], scene=sc)
 
