@@ -2357,7 +2357,40 @@ def sanitize_system(sd: dict, query: str = "") -> dict | None:
            "components": bool(sd.get("components")) or bool(re.search(r'\bcomponents?\b', query, re.I)),
            "vectors": [v for v in (sd.get("vectors") or ["mg", "N", "f", "T", "F"]) if isinstance(v, str) and SYS_VEC.match(v)][:12]}
     if str(sd.get("gravity") or "").lower() == "mutual": out["gravity"] = "mutual"; out["G"] = _num(sd.get("G"), 1e-6, 1e6, 1)
+    else: _support(out, query)
     return out
+
+def _support(sy: dict, query: str) -> None:
+    """Nothing should fall through the picture by accident: a block with nothing under it (no surface, no block, no string)
+    is set down on the block below it, or on a floor — unless the question is really about falling or flying."""
+    if re.search(r'\b(fall\w*|dropped|drop|thrown|projectile|free[- ]?fall|launched|hanging|hangs?|suspended|pulley|atwood|lift|elevator|orbit|collid\w*|vertical(?:ly)? up)\b', query, re.I): return
+    tied = {l.get(k) for l in sy["links"] for k in ("a", "b")}
+    dyn = [b for b in sy["bodies"] if not b.get("fixed") and b["id"] not in tied and b["shape"] in ("box", "block", "ball", "disc", "sphere", "cylinder", "ring")]
+    if not dyn: return
+    half = lambda b: (b.get("h") or (2 * b["r"] if b.get("r") else .5)) / 2
+    halfw = lambda b: (b.get("w") or (2 * b["r"] if b.get("r") else .5)) / 2
+    def surf_y(b):            # height of a surface just under the body's centre, if any
+        best = None
+        for f in sy["surfaces"]:
+            (x1, y1), (x2, y2) = f["from"], f["to"]
+            if min(x1, x2) - 1e-6 <= b["x"] <= max(x1, x2) + 1e-6 and abs(x2 - x1) > 1e-6:
+                y = y1 + (y2 - y1) * (b["x"] - x1) / (x2 - x1)
+                if y <= b["y"] + 1e-6 and (best is None or y > best): best = y
+        return best
+    for b in sorted(dyn, key=lambda b: b["y"]):
+        below = [o for o in sy["bodies"] if o is not b and abs(o["x"] - b["x"]) < halfw(o) + halfw(b) * .5 and o["y"] < b["y"]]
+        top = max((o["y"] + half(o) for o in below), default=None)
+        fy = surf_y(b)
+        if top is not None and (fy is None or top >= fy - 1e-6):
+            b["y"] = round(top + half(b), 4)                                           # rests exactly on the block below
+        elif fy is not None:
+            if b["y"] - half(b) - fy > .02: b["y"] = round(fy + half(b), 4)            # sits on its surface, not above it
+        else:                                                                           # nothing at all under it: give it a floor
+            lo = min(o["y"] - half(o) for o in dyn)
+            xs = [o["x"] for o in sy["bodies"]]
+            mu = 0 if re.search(r'\b(smooth|frictionless)\s+(?:horizontal\s+)?(?:floor|surface|ground|table)', query, re.I) else None
+            sy["surfaces"].append({"id": "floor", "from": [round(min(xs) - 3, 3), round(lo, 4)], "to": [round(max(xs) + 30, 3), round(lo, 4)], "mu": mu or 0})
+            b["y"] = round(lo + half(b), 4)
 
 SPACE_SHAPES = {"disc", "disk", "ring", "hoop", "sphere", "shell", "cylinder", "cone", "rod", "point"}
 SPACE_VEC = re.compile(r'^(w|W|Wt|L|Lz|Lcm|Lco|vcm|tau|v)$')
@@ -2604,6 +2637,76 @@ def auto_pendulum(q: str) -> dict | None:
     sim = {"model": "pendulum", "params": {"L": L, "g": g, "m": m or 1, "gx": round(gx, 4), "gy": round(gy, 4), "theta0": 12, "field": field, **({"pi": round(pi, 6)} if pi2_10 else {})},
            "vectors": vecs}
     return {"sim": sim, "facts": "; ".join(facts), "key": _fmt(T, 2), "unit": "s", "geff": ge, "theta_eq": te}
+
+def auto_stack(q: str) -> dict | None:
+    """Block A on block B on a floor, a horizontal force on one of them: works out the largest force for moving together and,
+    for a given force, whether they slip and each acceleration — then builds that picture exactly."""
+    if not re.search(r'\b(on top of|placed on|rests? on|kept on|lying on|sits? on)\b', q, re.I) or not re.search(r'\bblocks?\b', q, re.I): return None
+    if re.search(r'\b(pulley|incline|inclined|slope|ramp|spring|string)\b', q, re.I): return None
+    qq = re.sub(r'\b(?:take\s+)?g\s*(?:=|is|as)\s*\d+(?:\.\d+)?', ' ', q, flags=re.I)
+    g = _numval(r'\bg\s*(?:=|is|as)\s*(\d+(?:\.\d+)?)', q) or 9.8
+    blk = re.findall(r'\bblock\s+([A-Z1-9])\b[^.]{0,30}?(?:of\s+)?mass\s*(?:of\s*|=\s*)?(\d+(?:\.\d+)?)\s*kg|\b(\d+(?:\.\d+)?)\s*kg\s+block\s+([A-Z1-9])?', qq)
+    named = []
+    for a1, m1, m2, a2 in blk:
+        named.append(((a1 or a2 or ""), float(m1 or m2)))
+    if len(named) < 2: return None
+    m_ = re.search(r'block\s+([A-Z1-9])\b[^.]{0,60}?\b(?:on top of|placed on|rests? on|kept on|lying on|sits? on)\s+(?:the\s+)?(?:top of\s+)?(?:a\s+|the\s+)?(?:block\s+)?([A-Z1-9])?', qq, re.I)
+    top_id = m_.group(1) if m_ else named[0][0]
+    up = next((n for n in named if n[0] == top_id), named[0]); lo = next(n for n in named if n is not up)
+    mA, mB = up[1], lo[1]; idA, idB = (up[0] or "A"), (lo[0] or "B")
+    mu = _numval(r'(?:friction|μ|mu)[^.]{0,80}?(?:between[^.]{0,40}?)?(?:is|=|of)\s*(\d*\.?\d+)', qq) or _numval(r'(?:μ|mu)\s*=\s*(\d*\.?\d+)', qq)
+    if mu is None: return None
+    mu2 = 0.0
+    m2 = re.search(r'(?:floor|ground|table|surface)[^.]{0,40}?(?:friction|μ|mu)[^.]{0,20}?(\d*\.?\d+)', qq, re.I)
+    if m2 and not re.search(r'smooth|frictionless', qq, re.I): mu2 = float(m2.group(1))
+    on_low = bool(re.search(r'(?:applied|acts?|act)\s+(?:on|to)\s+(?:the\s+)?(?:lower|bottom)\s+block|(?:applied|acts?)\s+(?:on|to)\s+(?:the\s+)?block\s+' + re.escape(idB) + r'\b|on\s+(?:the\s+)?(?:lower|bottom) block', qq, re.I))
+    on_up = bool(re.search(r'(?:applied|acts?|act)\s+(?:on|to)\s+(?:the\s+)?(?:upper|top)\s+block|(?:applied|acts?)\s+(?:on|to)\s+(?:the\s+)?block\s+' + re.escape(idA) + r'\b', qq, re.I))
+    if on_low == on_up: return None
+    Fs = [float(x) for x in re.findall(r'F\s*=\s*(\d+(?:\.\d+)?)\s*N', qq)] or [float(x) for x in re.findall(r'(\d+(?:\.\d+)?)\s*N\b', qq)]
+    M = mA + mB; fl = mu2 * M * g; fmax_s = mu * mA * g
+    facts = [f"total mass {_fmt(mA)} + {_fmt(mB)} = {_fmt(M)} kg; friction between the blocks can be at most μ m_{idA} g = {_fmt(mu)} × {_fmt(mA)} × {_fmt(g)} = {_fmt(fmax_s)} N"
+             + (f"; floor friction μ₂(m_{idA}+m_{idB})g = {_fmt(fl)} N" if mu2 else "; the floor is smooth")]
+    if on_low:
+        amax = mu * g; Fmax = M * amax + fl
+        facts.append(f"force on the lower block: only friction moves the upper block, so the common acceleration is at most a_max = μg = {_fmt(amax)} m/s²; "
+                     f"F_max = (m_{idA}+m_{idB}) a_max{' + floor friction' if mu2 else ''} = {_fmt(M)} × {_fmt(amax)}{f' + {_fmt(fl)}' if mu2 else ''} = {_fmt(Fmax)} N")
+    else:
+        amax = (fmax_s - fl) / mB; Fmax = M * amax + fl
+        facts.append(f"force on the upper block: only friction moves the lower block, so a_max = (μ m_{idA} g{' − floor friction' if mu2 else ''})/m_{idB} = {_fmt(amax)} m/s²; "
+                     f"F_max = (m_{idA}+m_{idB}) a_max{' + floor friction' if mu2 else ''} = {_fmt(Fmax)} N")
+    keys = [_fmt(Fmax)]
+    F = next((f for f in Fs if abs(f - Fmax) > 1e-9), None) if Fs else None
+    aA = aB = None
+    if F is not None:
+        if F <= Fmax + 1e-9:
+            a = (F - fl) / M; aA = aB = a
+            facts.append(f"for F = {_fmt(F)} N (not more than {_fmt(Fmax)} N) they move together: a = {'(F − floor friction)' if mu2 else 'F'}/(m_{idA}+m_{idB}) = {_fmt(a)} m/s² for both")
+            keys.append(_fmt(a))
+        elif on_low:
+            aA = mu * g; aB = (F - fmax_s - fl) / mB
+            facts.append(f"for F = {_fmt(F)} N (more than {_fmt(Fmax)} N) the blocks slip: kinetic friction μ m_{idA} g = {_fmt(fmax_s)} N acts forward on {idA} and backward on {idB}; "
+                         f"a_{idA} = μg = {_fmt(aA)} m/s²; a_{idB} = (F − {_fmt(fmax_s)}{f' − {_fmt(fl)}' if mu2 else ''})/m_{idB} = ({_fmt(F)} − {_fmt(fmax_s + fl)})/{_fmt(mB)} = {_fmt(aB)} m/s²"
+                         + (f" (= {_fmt((F - fmax_s - fl) * 3 / mB)}/3)" if abs(mB - 3) < 1e-9 else ""))
+            keys += [_fmt(aA), _fmt(aB)]
+        else:
+            aA = (F - fmax_s) / mA; aB = (fmax_s - fl) / mB
+            facts.append(f"for F = {_fmt(F)} N (more than {_fmt(Fmax)} N) the blocks slip: a_{idA} = (F − μ m_{idA} g)/m_{idA} = {_fmt(aA)} m/s²; a_{idB} = {_fmt(aB)} m/s²")
+            keys += [_fmt(aA), _fmt(aB)]
+    Fd = F if F is not None else Fmax
+    # the picture: a long lower block, the upper block near its front so it stays on it while it slides back
+    wB, hB, wA, hA = 3.0, .75, 1.0, .7
+    rel = abs((aA or 0) - (aB or 0))
+    xA = (wB / 2 - wA / 2) * (1 if on_low else -1)          # starts at the front edge (or back edge) so it stays on B while it slides
+    room = wB - wA / 2 - .1
+    dur = 3.0 if rel < 1e-6 else max(1.2, min(4.0, .82 * (2 * room / rel) ** .5))   # ends while A is still fully on B
+    sysd = {"bodies": [{"id": idB, "shape": "box", "m": mB, "x": 0, "y": hB / 2, "w": wB, "h": hB, "mu": mu, "label": f"{idB} · {_fmt(mB)} kg"},
+                       {"id": idA, "shape": "box", "m": mA, "x": xA, "y": hB + hA / 2, "w": wA, "h": hA, "mu": mu, "label": f"{idA} · {_fmt(mA)} kg"}],
+            "surfaces": [{"id": "floor", "from": [-3, 0], "to": [60, 0], "mu": mu2}],
+            "links": [], "forces": [{"id": "F", "on": idB if on_low else idA, "fx": Fd, "fy": 0, "label": f"F = {_fmt(Fd)} N"}],
+            "g": g, "duration": round(dur, 2), "components": False, "vectors": ["mg", "N", "f", "F"]}
+    calc = [{"f": f"a_{{{idA}}}", "q": f"a_{idA}", "u": "m/s²"}, {"f": f"a_{{{idB}}}", "q": f"a_{idB}", "u": "m/s²"}]
+    sim = {"model": "system", "system": sysd, "vectors": sysd["vectors"], "facts": "; ".join(facts), "key": keys[0], "autocalc": calc}
+    return {"sim": sim, "facts": "; ".join(facts), "key": keys[0], "keys": keys, "unit": "N", "Fmax": Fmax, "aA": aA, "aB": aB}
 
 def auto_motion(q: str) -> dict | None:
     """'A 2 kg block moves at 10 m/s… R = −8v' → one body on a floor with that force, exactly as stated."""
@@ -2896,7 +2999,7 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
            (f"\n\nA careful worked solution (already checked). Build the visual explanation from it — same set-up, same "
             f"numbers, same final answer (only change something if it is definitely wrong):\n{solution[:5000]}" if solution else "")
     # when the simulator can work the problem exactly, the explanation must agree with it
-    pend = auto_pendulum(query)
+    pend = auto_pendulum(query) or auto_stack(query)
     pre = None if pend else auto_motion(query)
     key = None; key_unit = "m"
     if pend:
@@ -2905,7 +3008,15 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
                  + pend["facts"] + ". THE PICTURE is already built: a pendulum model whose bob hangs tilted at the equilibrium angle "
                  "and swings about it. Its parts for 'show': bob, string, pivot, path, mean (the tilted equilibrium line), extreme, angle, "
                  "field; vectors: T, mg, qE (the extra force — electric force or pseudo-force), geff (effective gravity, dashed), v, a. "
-                 "Teach: why the bob tilts (qE and mg add to an effective weight), the equilibrium angle, then why the period uses g_eff.")
+                 "Teach: why the bob tilts (qE and mg add to an effective weight), the equilibrium angle, then why the period uses g_eff."
+                 if pend["sim"]["model"] == "pendulum" else
+                 "\n\nEXACT RESULTS worked out by the simulator (your board, steps, explain and answer MUST agree with these — every "
+                 "number): " + pend["facts"] + ". THE PICTURE is already built: the upper block resting on a long lower block on the floor, "
+                 "the force F on the block the question says. Parts for 'show': the block ids, F, floor; vectors mg, N, f (friction "
+                 "between the blocks — forward on one, backward on the other: Newton's third law), F, a. Teach: why friction is what "
+                 "drags the other block, the largest friction possible, the largest common acceleration, F_max, then what happens at "
+                 "the given force (together or slipping) and each acceleration. Write the answer as plain text, e.g. "
+                 "'F_max = 20 N; at F = 25 N: a_A = 4 m/s², a_B = 5.67 m/s²'.")
     if pre:
         tmp = {"model": "system", "system": pre}
         try: annotate_motion(tmp, query)
@@ -2931,7 +3042,14 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
         d = cand
         if key and attempt == 0:
             said = json.dumps({k_: cand.get(k_) for k_ in ("answer", "explain", "board")}, ensure_ascii=False)
-            if not re.search(r'(?<![\d.])' + re.escape(key) + r'(?!\d)', said):
+            final = json.dumps({k_: cand.get(k_) for k_ in ("answer",)}, ensure_ascii=False)        # the answer line itself must carry every result
+            miss = [k_ for k_ in ((pend or {}).get("keys") or []) if not re.search(r'(?<![\d.])' + re.escape(k_) + r'(?!\d)', final)] or \
+                   [k_ for k_ in ([] if (pend or {}).get("keys") else [key]) if not re.search(r'(?<![\d.])' + re.escape(k_) + r'(?!\d)', said)]
+            if miss and pend and pend.get("keys"):
+                print(f"[scene] answer misses exact results {miss} — asking again")
+                user += f"\n\nYOUR ANSWER WAS WRONG OR INCOMPLETE. The exact results are: {pend['facts']}. Redo it so every one of these numbers appears."
+                continue
+            if miss:
                 print(f"[scene] answer disagrees with the exact result ({key}) — asking again")
                 user += f"\n\nYOUR ANSWER WAS WRONG. The correct final answer is {key} {key_unit}. Redo the working so it reaches exactly this."
                 continue
@@ -2980,7 +3098,9 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
             {"pendulum": r'pendulum|\bbob\b', "spring": r'spring|harmonic|\bshm\b', "circular": r'circular|centripetal|revolv',
              "lens": r'\blens', "mirror": r'mirror'}[sim["model"]], query, re.I) and auto_motion(query):
         print(f"[scene] the AI drew a {sim['model']} for a different problem — using the motion described instead"); sim = None
-    if pend:                                             # exactly as the question says, whatever the AI drew
+    if pend and pend["sim"]["model"] == "system":
+        sim = json.loads(json.dumps(pend["sim"])); kind = "sim"
+    elif pend:                                           # exactly as the question says, whatever the AI drew
         sim = json.loads(json.dumps(pend["sim"])); kind = "sim"
         sim["facts"] = pend["facts"]; sim["key"] = pend["key"]
         sim["autocalc"] = [{"f": "g_{eff}", "q": "geff", "u": "m/s²"}, {"f": "\\theta_{eq}", "q": "theta_eq", "u": "°"},
