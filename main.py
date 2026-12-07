@@ -2385,12 +2385,74 @@ SIM_SPEC = {   # model: (parameters with safe ranges, ids you can point at, even
                    ["string", "node", "antinode", "lambda", "components", "h1", "h2", "h3", "h4", "formula", "source", "slits", "waves", "screen",
                     "pattern", "bright", "dark", "beta", "photons", "light", "photon", "metal", "electron", "graph", "threshold", "KE", "classical"],
                    ["eject", "built"], ["components", "photons", "paths", "classical", "graph"]),
+    "wedge":      ({"M": (0.01, 1e4, 4), "m": (0.01, 1e4, 1), "theta": (5, 80, 30), "g": (1, 30, 9.8), "mu": (0, 2, 0), "F": (-1, 1e6, -1), "s0": (0.2, 0.85, 0.55)},
+                   ["wedge", "block", "slope", "angle", "F", "N", "mg", "Nx", "Ny", "ma", "a", "f", "status", "floor"],
+                   ["start", "edge", "end"], ["mg", "N", "F", "a", "ma", "Nx", "Ny", "f"]),
     "thermo":     ({"n": (0.01, 100, 1), "T1": (20, 5000, 300), "T2": (20, 5000, 600), "V1": (0.05, 5000, 10), "V2": (0.05, 5000, 20),
                     "gamma": (1.05, 1.8, 1.4)},
                    ["gas", "piston", "heat", "wall", "curve", "point", "W", "pv"], ["end"], ["W", "Q", "particles"])
 }
 
-SYS_SHAPES = {"box", "block", "circle", "disc", "cylinder", "sphere", "ring", "hoop", "shell", "rod", "plank", "beam", "point", "particle"}
+SYS_SHAPES = {"box", "block", "circle", "disc", "cylinder", "sphere", "ring", "hoop", "shell", "rod", "plank", "beam", "point", "particle",
+              "polygon", "wedge", "ramp", "triangle", "prism", "incline", "trapezium", "trapezoid", "step"}
+SYS_POLY = {"polygon", "wedge", "ramp", "triangle", "prism", "incline", "trapezium", "trapezoid", "step"}
+SYS_ALIAS = {"ball": "circle", "cube": "box", "crate": "box", "cart": "box", "trolley": "box", "car": "box", "bob": "circle", "stick": "rod",
+             "bar": "rod", "rope": "rod", "plate": "plank", "board": "plank", "slab": "plank", "wheel": "disc", "disk": "disc", "cylinder_solid": "disc",
+             "pipe": "ring", "tube": "ring", "marble": "sphere", "bead": "point", "mass": "box", "body": "box", "object": "box", "inclined plane": "wedge",
+             "inclined_plane": "wedge", "slope": "wedge", "hill": "wedge", "block_wedge": "wedge"}
+
+def _hull(P):
+    """Convex hull, counter-clockwise (the physics engine needs convex outlines)."""
+    P = sorted(set((round(x, 5), round(y, 5)) for x, y in P))
+    if len(P) < 3: return P
+    cr = lambda o, a, b: (a[0]-o[0])*(b[1]-o[1]) - (a[1]-o[1])*(b[0]-o[0])
+    lo, up = [], []
+    for q in P:
+        while len(lo) >= 2 and cr(lo[-2], lo[-1], q) <= 1e-12: lo.pop()
+        lo.append(q)
+    for q in reversed(P):
+        while len(up) >= 2 and cr(up[-2], up[-1], q) <= 1e-12: up.pop()
+        up.append(q)
+    return lo[:-1] + up[:-1]
+
+def _poly_centroid(P):
+    A = cx = cy = 0.0
+    for i in range(len(P)):
+        (x1, y1), (x2, y2) = P[i], P[(i + 1) % len(P)]
+        c = x1 * y2 - x2 * y1; A += c; cx += (x1 + x2) * c; cy += (y1 + y2) * c
+    A /= 2
+    return (cx / (6 * A), cy / (6 * A), abs(A)) if abs(A) > 1e-9 else (sum(p[0] for p in P) / len(P), sum(p[1] for p in P) / len(P), 0.0)
+
+def _sys_poly(b: dict, shape: str) -> tuple | None:
+    """Any outline as a rigid body. 'pts' are WORLD points (metres, y up) — or, for a wedge/ramp/triangle without pts, it is built from
+    x (left end of its base), y (base height), w (base), h or angle, and 'rise' ('right' = the slope climbs to the right).
+    Returns (vertices relative to the centroid, centroid x, centroid y); concave outlines become their convex hull."""
+    pts = b.get("pts") or b.get("points") or b.get("vertices")
+    if isinstance(pts, list) and len(pts) >= 3:
+        P = [(_num(q[0], -200, 200, 0), _num(q[1], -200, 200, 0)) for q in pts[:16] if isinstance(q, (list, tuple)) and len(q) >= 2]
+        if str(b.get("frame") or "").lower() in ("local", "body", "relative"):
+            P = [(x + _num(b.get("x"), -200, 200, 0), y + _num(b.get("y"), -200, 200, 0)) for x, y in P]
+    else:
+        w = _num(b.get("w") or b.get("base") or b.get("L"), .05, 50, 2.4)
+        ang = _num(next((b.get(k) for k in ("theta", "incline", "slope", "angle") if b.get(k) is not None), None), 1, 89, None)
+        h = _num(b.get("h"), .02, 50, None) or (w * math.tan(math.radians(ang)) if ang else w * .577)
+        x0, y0 = _num(b.get("x"), -200, 200, 0), _num(b.get("y"), -200, 200, 0)
+        if shape in ("trapezium", "trapezoid"):
+            top = _num(b.get("top"), .02, 50, w / 2); d = (w - top) / 2
+            P = [(x0, y0), (x0 + w, y0), (x0 + w - d, y0 + h), (x0 + d, y0 + h)]
+        elif shape == "step": P = [(x0, y0), (x0 + w, y0), (x0 + w, y0 + h), (x0, y0 + h)]
+        elif str(b.get("rise") or "right").lower().startswith("l"): P = [(x0, y0), (x0 + w, y0), (x0, y0 + h)]
+        else: P = [(x0, y0), (x0 + w, y0), (x0 + w, y0 + h)]
+    H = _hull(P)
+    if len(H) < 3: return None
+    if len(H) > 8:                                    # the engine takes up to 8 corners: keep the most important ones
+        while len(H) > 8:
+            i = min(range(len(H)), key=lambda i: abs((H[i][0]-H[i-1][0])*(H[(i+1)%len(H)][1]-H[i-1][1]) - (H[(i+1)%len(H)][0]-H[i-1][0])*(H[i][1]-H[i-1][1])))
+            H.pop(i)
+    cx, cy, A = _poly_centroid(H)
+    if A < 1e-4: return None
+    return [[round(x - cx, 5), round(y - cy, 5)] for x, y in H], round(cx, 5), round(cy, 5)
+
 SYS_INERTIA = {"disc", "cylinder", "solid_cylinder", "sphere", "solid_sphere", "ring", "hoop", "hollow_cylinder", "shell", "hollow_sphere"}
 SYS_VEC = re.compile(r'^(mg|N|f|T|F|v|a)(_[A-Za-z]\w{0,11})?$|^components$')
 
@@ -2408,14 +2470,23 @@ def sanitize_system(sd: dict, query: str = "") -> dict | None:
     """Keep a model-written physical system safe and sensible: known shapes, sane numbers, links that point at real bodies."""
     if not isinstance(sd, dict): return None
     bodies, ids = [], set()
-    for i, b in enumerate((sd.get("bodies") or [])[:10]):
+    for i, b in enumerate((sd.get("bodies") or [])[:16]):
         if not isinstance(b, dict): continue
         bid = re.sub(r'\W', '', str(b.get("id") or f"B{i+1}"))[:8] or f"B{i+1}"
         if not re.match(r'^[A-Za-z]', bid) or bid in ids: bid = f"B{i+1}"
         ids.add(bid)
-        shape = str(b.get("shape") or "box").lower()
-        shape = shape if shape in SYS_SHAPES else "box"
+        shape = str(b.get("shape") or ("polygon" if b.get("pts") else "box")).lower().strip()
+        shape = SYS_ALIAS.get(shape, shape)
+        if shape not in SYS_SHAPES: shape = "polygon" if isinstance(b.get("pts"), list) else "box"
         o = {"id": bid, "shape": shape, "m": _num(b.get("m"), 1e-3, 1e7, 1), "x": _num(b.get("x"), -200, 200, 0), "y": _num(b.get("y"), -200, 200, 0)}
+        if shape in SYS_POLY:
+            pg = _sys_poly(b, shape)
+            if not pg: shape = o["shape"] = "box"
+            else:
+                o["shape"] = "polygon"; o["kind"] = shape; o["pts"], o["x"], o["y"] = pg
+                b = {k: v for k, v in b.items() if k not in ("angle", "w", "h", "r", "L")}     # the outline already carries the slope; angle is not a tilt
+                if b.get("fixed") is None and shape in ("ramp", "incline", "step") and not re.search(r"\b(free to (move|slide)|smooth (floor|surface|table)|movable|moves?)\b", query, re.I):
+                    b = {**b, "fixed": True}
         for k, lo, hi in (("w", .02, 50), ("h", .02, 50), ("r", .01, 50), ("L", .05, 100), ("angle", -360, 360), ("vx", -500, 500),
                           ("vy", -500, 500), ("w0", -100, 100), ("mu", 0, 2), ("e", 0, 1)):
             if b.get(k) is not None:
@@ -2427,11 +2498,11 @@ def sanitize_system(sd: dict, query: str = "") -> dict | None:
         bodies.append(o)
     if not bodies: return None
     surfaces = []
-    for i, f in enumerate((sd.get("surfaces") or [])[:8]):
+    for i, f in enumerate((sd.get("surfaces") or [])[:14]):
         a, b = (_pt(f.get("from")), _pt(f.get("to"))) if isinstance(f, dict) else (None, None)
         if a and b and a != b: surfaces.append({"id": re.sub(r'\W', '', str(f.get("id") or f"s{i}"))[:10] or f"s{i}", "from": a, "to": b, "mu": _num(f.get("mu"), 0, 2, 0)})
     links = []
-    for i, l in enumerate((sd.get("links") or [])[:12]):
+    for i, l in enumerate((sd.get("links") or [])[:16]):
         if not isinstance(l, dict): continue
         t = str(l.get("type") or "string").lower()
         t = {"rope": "string", "thread": "string", "cord": "string", "hinge": "pivot", "axle": "pivot", "rigid": "rod"}.get(t, t)
@@ -2450,7 +2521,7 @@ def sanitize_system(sd: dict, query: str = "") -> dict | None:
         if t in ("string", "rod", "spring") and not o["b"] and not o.get("atB") and not o.get("at"): continue   # tied to nothing
         links.append(o)
     forces = []
-    for i, f in enumerate((sd.get("forces") or [])[:6]):
+    for i, f in enumerate((sd.get("forces") or [])[:10]):
         if isinstance(f, dict) and str(f.get("on")) in ids:
             kind = str(f.get("type") or "").lower()
             drag = _num(f.get("drag") if f.get("drag") is not None else (f.get("k") if kind in ("drag", "resistive", "viscous", "linear") else None), 0, 1e6)
@@ -2471,37 +2542,89 @@ def sanitize_system(sd: dict, query: str = "") -> dict | None:
     else: _support(out, query)
     return out
 
+def _sys_extent(b: dict) -> tuple:
+    """(bottom offset below the centre, half width) of a body as placed."""
+    if b["shape"] == "polygon":
+        ys = [q[1] for q in b["pts"]]; xs = [q[0] for q in b["pts"]]
+        return -min(ys), (max(xs) - min(xs)) / 2
+    if b["shape"] in ("rod", "plank", "beam"): return (b.get("h") or .04) / 2, (b.get("L") or b.get("w") or 1) / 2
+    if b["shape"] in ("box", "block"): return (b.get("h") or .5) / 2, (b.get("w") or .5) / 2
+    r = b.get("r") or .25
+    return r, r
+
+def _sys_supports(sy: dict, skip: str = "") -> list:
+    """Every upward-facing line something can rest on: surfaces, the top faces of polygons (a wedge's slope), the tops of blocks."""
+    out = []
+    for f in sy["surfaces"]:
+        (x1, y1), (x2, y2) = f["from"], f["to"]
+        if abs(x2 - x1) > 1e-6: out.append((((x1, y1), (x2, y2)) if x1 < x2 else ((x2, y2), (x1, y1))) + (f.get("id"), None))   # left to right: its up side is up
+    for b in sy["bodies"]:
+        if b["id"] == skip: continue
+        if b["shape"] == "polygon":
+            P = [(b["x"] + q[0], b["y"] + q[1]) for q in b["pts"]]
+            for k in range(len(P)):
+                a, c = P[k], P[(k + 1) % len(P)]
+                if c[0] < a[0] - 1e-6: out.append((c, a, b["id"], min(q[1] for q in P)))   # counter-clockwise: an edge going left is a top face
+        elif b["shape"] in ("box", "block", "plank", "beam") and abs(b.get("angle") or 0) < 1:
+            bot, hw = _sys_extent(b); top = b["y"] + ((b.get("h") or .5) / 2 if b["shape"] in ("box", "block") else (b.get("h") or .04) / 2)
+            out.append(((b["x"] - hw, top), (b["x"] + hw, top), b["id"], b["y"]))
+    return out
+
 def _support(sy: dict, query: str) -> None:
-    """Nothing should fall through the picture by accident: a block with nothing under it (no surface, no block, no string)
-    is set down on the block below it, or on a floor — unless the question is really about falling or flying."""
-    if re.search(r'\b(fall\w*|dropped|drop|thrown|projectile|free[- ]?fall|launched|hanging|hangs?|suspended|pulley|atwood|lift|elevator|orbit|collid\w*|vertical(?:ly)? up)\b', query, re.I): return
-    tied = {l.get(k) for l in sy["links"] for k in ("a", "b")}
-    dyn = [b for b in sy["bodies"] if not b.get("fixed") and b["id"] not in tied and b["shape"] in ("box", "block", "ball", "disc", "sphere", "cylinder", "ring")]
+    """Nothing should float or sink by accident. Every free body is set down on what is really under it — a floor, a ramp, the sloped face
+    of a wedge (turned to its angle), or the block beneath; a floor is added only when there is nothing at all under it.
+    Not for questions about falling, flying, hanging or orbits."""
+    if re.search(r'\b(fall\w*|dropped|drop|thrown|projectile|free[- ]?fall|launched|lift|elevator|orbit|collid\w*|vertical(?:ly)? up)\b', query, re.I): return
+    if re.search(r'\batwood\b', query, re.I): return
+    byid = {b["id"]: b for b in sy["bodies"]}
+    hang = set()                                   # bodies that hang (under a pulley, or from a point above them) keep their place
+    for l in sy["links"]:
+        ends = [e for e in (l.get("a"), l.get("b")) if e in byid]
+        if l["type"] == "pulley" and l.get("pulley"):
+            px, py = l["pulley"]
+            for e in ends:
+                b = byid[e]; bot, hw = _sys_extent(b)
+                if abs(b["x"] - px) < hw + (l.get("r") or .12) + .35 and b["y"] < py: hang.add(e)
+        elif len(ends) == 1:
+            at = l.get("at") or l.get("atB") or l.get("atA")
+            b = byid[ends[0]]
+            if l["type"] in ("string", "rod", "pivot") or (at and at[1] > b["y"] + _sys_extent(b)[0]): hang.add(ends[0])
+    dyn = [b for b in sy["bodies"] if not b.get("fixed") and b["id"] not in hang and b["shape"] not in ("point", "particle", "rod")]
+    if re.search(r'\b(hanging|hangs?|suspended)\b', query, re.I) and not any(l["type"] == "pulley" for l in sy["links"]): return
     if not dyn: return
-    half = lambda b: (b.get("h") or (2 * b["r"] if b.get("r") else .5)) / 2
-    halfw = lambda b: (b.get("w") or (2 * b["r"] if b.get("r") else .5)) / 2
-    def surf_y(b):            # height of a surface just under the body's centre, if any
+    for b in sorted(dyn, key=lambda b: (b["shape"] != "polygon", b["y"] - _sys_extent(b)[0])):
+        bot, hw = _sys_extent(b)
         best = None
-        for f in sy["surfaces"]:
-            (x1, y1), (x2, y2) = f["from"], f["to"]
-            if min(x1, x2) - 1e-6 <= b["x"] <= max(x1, x2) + 1e-6 and abs(x2 - x1) > 1e-6:
-                y = y1 + (y2 - y1) * (b["x"] - x1) / (x2 - x1)
-                if y <= b["y"] + 1e-6 and (best is None or y > best): best = y
-        return best
-    for b in sorted(dyn, key=lambda b: b["y"]):
-        below = [o for o in sy["bodies"] if o is not b and abs(o["x"] - b["x"]) < halfw(o) + halfw(b) * .5 and o["y"] < b["y"]]
-        top = max((o["y"] + half(o) for o in below), default=None)
-        fy = surf_y(b)
-        if top is not None and (fy is None or top >= fy - 1e-6):
-            b["y"] = round(top + half(b), 4)                                           # rests exactly on the block below
-        elif fy is not None:
-            if b["y"] - half(b) - fy > .02: b["y"] = round(fy + half(b), 4)            # sits on its surface, not above it
-        else:                                                                           # nothing at all under it: give it a floor
-            lo = min(o["y"] - half(o) for o in dyn)
+        for (a, c, sid, base) in _sys_supports(sy, b["id"]):
+            if base is not None and (b["shape"] == "polygon" and sid in {o["id"] for o in sy["bodies"] if o["shape"] != "polygon"}): continue   # a wedge never sits on a block
+            if base is not None and b["y"] <= base + 1e-6: continue                 # it can only rest on something lower down
+            # the point of this line under the body (for a slope: where the body's foot touches it)
+            dx, dy = c[0] - a[0], c[1] - a[1]; L = math.hypot(dx, dy); ux, uy = dx / L, dy / L; nx, ny = -uy, ux
+            slope = abs(dy) > 1e-3 * abs(dx)
+            fx = b["x"] - (nx * bot if slope and b["shape"] != "polygon" else 0)
+            if not (min(a[0], c[0]) - 1e-6 <= fx <= max(a[0], c[0]) + 1e-6): continue
+            fy = a[1] + dy * (fx - a[0]) / dx
+            gap = (b["y"] - bot) - fy
+            if gap < -max(.6, bot * 1.5) and base is None: continue      # a floor far above the body is not what it rests on (inside a wedge is: lift it out)
+            if best is None or fy > best[1]: best = (fx, fy, nx, ny, slope, sid, math.degrees(math.atan2(dy, dx)))
+        if best:
+            fx, fy, nx, ny, slope, sid, ang = best
+            if b["shape"] == "polygon":
+                if abs(b["y"] - bot - fy) > .01: b["y"] = round(fy + bot, 5)
+            elif slope and b["shape"] in ("box", "block", "circle", "disc", "sphere", "cylinder", "ring", "hoop", "shell"):
+                b["x"], b["y"] = round(fx + nx * bot, 5), round(fy + ny * bot, 5)
+                if b["shape"] in ("box", "block"): b["angle"] = round(ang, 4)
+            elif abs(b["y"] - bot - fy) > .01: b["y"] = round(fy + bot, 5)
+        else:
+            others = [o for o in sy["bodies"] if o is not b]
+            lo = min([b["y"] - bot] + [o["y"] - _sys_extent(o)[0] for o in others if not o.get("fixed")])
             xs = [o["x"] for o in sy["bodies"]]
             mu = 0 if re.search(r'\b(smooth|frictionless)\s+(?:horizontal\s+)?(?:floor|surface|ground|table)', query, re.I) else None
-            sy["surfaces"].append({"id": "floor", "from": [round(min(xs) - 3, 3), round(lo, 4)], "to": [round(max(xs) + 30, 3), round(lo, 4)], "mu": mu or 0})
-            b["y"] = round(lo + half(b), 4)
+            if not any(f["id"] == "floor" for f in sy["surfaces"]):
+                sy["surfaces"].append({"id": "floor", "from": [round(min(xs) - 3, 3), round(lo, 4)], "to": [round(max(xs) + 30, 3), round(lo, 4)], "mu": mu or 0})
+                b["y"] = round(lo + bot, 5)
+            else:
+                fl = next(f for f in sy["surfaces"] if f["id"] == "floor"); b["y"] = round(fl["from"][1] + bot, 5)
 
 SPACE_SHAPES = {"disc", "disk", "ring", "hoop", "sphere", "shell", "cylinder", "cone", "rod", "point"}
 SPACE_VEC = re.compile(r'^(w|W|Wt|L|Lz|Lcm|Lco|vcm|tau|v)$')
@@ -2886,11 +3009,12 @@ def _sim_strings(model: str, prm: dict, sd: dict, query: str) -> None:
 # ── CUSTOM ANIMATION: for concepts with no model of their own the AI designs the picture from safe building blocks ──
 CV_TYPES = {"rect", "circle", "ellipse", "line", "wire", "curve", "arrow", "text", "label", "battery", "resistor", "capacitor", "switch", "bulb",
             "coil", "meter", "magnet", "charge", "electron", "proton", "neutron", "dot", "nucleus", "atom", "lattice", "beaker", "particles",
-            "wave", "photon", "spring", "field", "graph"}
+            "wave", "photon", "spring", "field", "graph", "polygon", "path", "arc", "flask", "testtube", "burette", "ray"}
 CV_NUMS = {"x": (-60, 700), "y": (-60, 460), "x2": (-60, 700), "y2": (-60, 460), "w": (1, 640), "h": (1, 400), "r": (1, 200), "rx": (1, 320),
            "ry": (1, 200), "size": (6, 200), "angle": (-360, 360), "q": (-5, 5), "amp": (0, 150), "wl": (5, 900), "speed": (-400, 400),
            "opacity": (0, 1), "level": (0, 1), "glow": (0, 1), "at": (-1e6, 1e6), "n": (0, 120), "lines": (2, 24), "spin": (-720, 720),
-           "Z": (1, 40), "N": (0, 50), "temp": (10, 5000), "len": (0, 700)}
+           "Z": (1, 40), "N": (0, 50), "temp": (10, 5000), "len": (0, 700), "a1": (-720, 720), "a2": (-720, 720), "width": (0.5, 12), "ri": (1, 3), "disp": (0, 6)}
+_CV_D = re.compile(r"^[MLHVCSQTAZmlhvcsqtaz0-9eE.,\s+\-]{2,1200}$")
 CV_COLORS = {"blue", "red", "green", "orange", "purple", "gray", "grey", "yellow", "black", "pink", "teal", "brown", "cyan", "gold", "silver", "white"}
 _CV_SEC = (r"circuits?|current electricity|ohm.?s law|resistors?|resistance|series and parallel|kirchhoff|wheatstone|potentiometer|capacit\w*|"
            r"electric (field|potential|flux|dipole)|field lines?|coulomb.?s law|gauss|electrostatic\w*|charging by|conductor|insulator|"
@@ -2915,9 +3039,18 @@ def _cv_obj(o: dict, i: int, ids: set) -> dict | None:
     if not isinstance(o, dict): return None
     t = str(o.get("type") or "").lower()
     t = {"cell": "battery", "lamp": "bulb", "light bulb": "bulb", "ammeter": "meter", "voltmeter": "meter", "galvanometer": "meter",
-         "inductor": "coil", "solenoid": "coil", "polyline": "curve", "path": "curve", "box": "rect", "gas": "particles", "fieldlines": "field",
+         "inductor": "coil", "solenoid": "coil", "polyline": "curve", "box": "rect", "poly": "polygon", "triangle": "polygon", "shape": "polygon",
+         "wedge": "polygon", "ramp": "polygon", "angle": "arc", "angle_mark": "arc", "prism": "polygon", "glass_block": "polygon", "slab": "polygon",
+         "conical flask": "flask", "conical_flask": "flask", "erlenmeyer": "flask", "erlenmeyer flask": "flask", "round bottom flask": "flask",
+         "round_bottom_flask": "flask", "volumetric flask": "flask", "volumetric_flask": "flask", "test tube": "testtube", "test_tube": "testtube",
+         "tube": "testtube", "pipette": "burette", "light": "ray", "light ray": "ray", "light_ray": "ray", "beam": "ray", "laser": "ray", "incident ray": "ray", "gas": "particles", "fieldlines": "field",
          "field lines": "field", "ion": "charge"}.get(t, t)
+    if t == "path" and not (isinstance(o.get("d"), str) and _CV_D.match(o["d"].strip())): t = "curve" if o.get("pts") else ""
     if t not in CV_TYPES: return None
+    raw_t = str(o.get("type") or "").lower()
+    if t == "flask" and not o.get("kind"): o = {**o, "kind": "round" if "round" in raw_t else "volumetric" if "volumetric" in raw_t else "conical"}
+    for k_ in ("refractive_index", "index", "n_glass", "mu_glass"):
+        if o.get(k_) is not None and o.get("ri") is None: o = {**o, "ri": o[k_]}
     oid = re.sub(r"\W", "", str(o.get("id") or f"o{i}"))[:12] or f"o{i}"
     if not re.match(r"^[A-Za-z]", oid) or oid in ids: oid = f"o{i}"
     out = {"id": oid, "type": t}
@@ -2931,11 +3064,16 @@ def _cv_obj(o: dict, i: int, ids: set) -> dict | None:
     for k, n in (("text", 80), ("label", 50), ("expr", 90), ("xl", 24), ("yl", 24)):
         if o.get(k) is not None and str(o[k]).strip(): out[k] = str(o[k]).strip()[:n]
     if str(o.get("anchor") or "") in ("start", "middle", "end"): out["anchor"] = o["anchor"]
-    if str(o.get("kind") or "").lower() in ("sc", "bcc", "fcc"): out["kind"] = str(o["kind"]).lower()
-    for k in ("dash", "on", "closed", "split", "open"):
+    if t == "path": out["d"] = re.sub(r"\s+", " ", o["d"].strip())
+    if t == "ray" and isinstance(o.get("aim") or o.get("to"), (list, tuple)):           # aim at a point: the angle is worked out exactly
+        ax, ay = _cvpt(o.get("aim") or o.get("to")) or [None, None]
+        if ax is not None and (ax, ay) != (out.get("x", 0), out.get("y", 0)):
+            out["angle"] = round(math.degrees(math.atan2(ay - out.get("y", 0), ax - out.get("x", 0))), 3)
+    if str(o.get("kind") or "").lower() in ("sc", "bcc", "fcc", "conical", "round", "volumetric"): out["kind"] = str(o["kind"]).lower()
+    for k in ("dash", "on", "closed", "split", "open", "white", "mirror", "stop"):
         if o.get(k) is not None: out[k] = bool(o[k])
     if isinstance(o.get("pts"), list):
-        pts = [_cvpt(p_) for p_ in o["pts"][:40] if isinstance(p_, (list, tuple)) and len(p_) >= 2]
+        pts = [_cvpt(p_) for p_ in o["pts"][:80] if isinstance(p_, (list, tuple)) and len(p_) >= 2]
         out["pts"] = [p_ for p_ in pts if p_]
     if isinstance(o.get("shells"), list): out["shells"] = [int(_num(x, 0, 32, 0)) for x in o["shells"][:7]]
     for k in ("xr", "yr"):
@@ -2969,7 +3107,7 @@ def _cv_set(lst, ids: set) -> list:
 def sanitize_canvas(sd: dict) -> dict | None:
     cv = sd.get("canvas") if isinstance(sd.get("canvas"), dict) else (sd.get("params") if isinstance(sd.get("params"), dict) and sd["params"].get("objects") else sd)
     objs, ids = [], set()
-    for i, o in enumerate((cv.get("objects") or [])[:60]):
+    for i, o in enumerate((cv.get("objects") or [])[:120]):
         c = _cv_obj(o, i, ids)
         if c: objs.append(c); ids.add(c["id"])
     for c in objs:                                            # field lines only from real charges / magnets
@@ -2984,7 +3122,7 @@ def _canvas_feedback(cand: dict) -> str:
     if not cv: return "the custom animation needs at least 3 valid objects (type from the list, numbers in the 640×400 frame)"
     ids = {o["id"] for o in cv["objects"]}; errs = []
     raw = (sd.get("canvas") or sd.get("params") or sd).get("objects") or []
-    bad = [str(o.get("type")) for o in raw if isinstance(o, dict) and str(o.get("type") or "").lower() not in CV_TYPES | {"cell", "lamp", "ammeter", "voltmeter", "inductor", "solenoid", "polyline", "path", "box", "gas", "ion", "galvanometer"}]
+    bad = [str(o.get("type")) for o in raw if isinstance(o, dict) and str(o.get("type") or "").lower() not in CV_TYPES | {"cell", "lamp", "ammeter", "voltmeter", "inductor", "solenoid", "polyline", "path", "box", "gas", "ion", "galvanometer", "poly", "triangle", "shape", "wedge", "ramp", "angle", "angle_mark"}]
     if bad: errs.append(f"unknown object types {sorted(set(bad))[:5]} — use only the listed types")
     off = [o["id"] for o in cv["objects"] if not (0 <= o.get("x", 320) <= 640 and 0 <= o.get("y", 200) <= 400)]
     if off: errs.append(f"objects outside the 640×400 frame: {off[:5]}")
@@ -2994,6 +3132,14 @@ def _canvas_feedback(cand: dict) -> str:
         if sh and not re.match(r"^L\d+$", sh) and sh not in ids: errs.append(f"step {j+1} shows '{sh}', which is not an object id")
         for ch in ((st.get("sim") or {}).get("set") or []) if isinstance(st.get("sim"), dict) else []:
             if isinstance(ch, dict) and str(ch.get("id")) not in ids: errs.append(f"step {j+1} changes '{ch.get('id')}', which is not an object id")
+    types = {o["type"] for o in cv["objects"]}
+    qtxt = json.dumps({k_: cand.get(k_) for k_ in ("title", "answer")}, ensure_ascii=False).lower()
+    if re.search(r"refract|prism|dispersion|total internal|snell|critical angle|glass (slab|block)|spectrum", qtxt) and "ray" not in types:
+        errs.append("this is about light bending, but there is no 'ray' object — give the glass shape 'ri' and add a ray (white:true for white light) so the page traces it")
+    if "ray" in types and not any(+o.get("ri", 0) > 1 for o in cv["objects"]) and re.search(r"refract|prism|dispersion|snell|internal", qtxt):
+        errs.append("the glass has no refractive index — set 'ri' (e.g. 1.5) on the prism/slab so the ray bends")
+    hand = [o["id"] for o in cv["objects"] if o["type"] in ("path", "curve", "polygon") and re.search(r"flask|test ?tube|burette|beaker", str(o.get("label", "")) + o["id"], re.I)]
+    if hand: errs.append(f"{hand[:3]} hand-draw apparatus — use the flask/testtube/burette/beaker types instead")
     if not any(isinstance(st, dict) and isinstance(st.get("sim"), dict) and st["sim"].get("set") for st in cand.get("steps") or []):
         errs.append("no step changes anything — use 'set' in steps so the picture moves as it is explained")
     return "; ".join(errs[:6])
@@ -3283,6 +3429,76 @@ def auto_pendulum(q: str) -> dict | None:
            "vectors": vecs}
     return {"sim": sim, "facts": "; ".join(facts), "key": _fmt(T, 2), "unit": "s", "geff": ge, "theta_eq": te}
 
+
+def _wedge_solve(M, m, th, g, mu, F):
+    """Both bodies exactly (as the page does): wedge acceleration A (to the left), block's acceleration up the slope relative to it, N."""
+    t = math.radians(th); c, s_ = math.cos(t), math.sin(t)
+    def solve(rows):
+        import itertools
+        A = [r[:3] for r in rows]; b = [r[3] for r in rows]
+        det = lambda a: a[0][0]*(a[1][1]*a[2][2]-a[1][2]*a[2][1])-a[0][1]*(a[1][0]*a[2][2]-a[1][2]*a[2][0])+a[0][2]*(a[1][0]*a[2][1]-a[1][1]*a[2][0])
+        D = det(A)
+        return None if abs(D) < 1e-12 else [det([[b[i] if k == j else v for k, v in enumerate(r)] for i, r in enumerate(A)]) / D for j in range(3)]
+    st = solve([[-m, s_, -c, 0], [0, -c, -s_, -m*g], [-M, -s_, c, -F]])          # together: A, N, f
+    if st and st[1] >= 0 and abs(st[2]) <= mu * st[1] + 1e-9: return st[0], 0.0, st[1]
+    fr = solve([[-m, m*c, s_, 0], [0, m*s_, -c, -m*g], [-M, 0, -s_, -F]]); d = (1 if fr and fr[1] > 0 else -1)
+    ph = -d * mu
+    k = solve([[-m, m*c, s_ - ph*c, 0], [0, m*s_, -(c + ph*s_), -m*g], [-M, 0, -(s_ - ph*c), -F]])
+    return (k[0], k[1], k[2]) if k else (0.0, 0.0, 0.0)
+
+def auto_wedge(q: str) -> dict | None:
+    """A block on the inclined face of a wedge that can move (smooth floor), with or without a horizontal force on the wedge.
+    Works the answer exactly; the page's wedge model then shows exactly that."""
+    if not re.search(r"\bwedge\b", q, re.I) or not re.search(r"\b(block|mass|body|particle|cube)\b", q, re.I): return None
+    if not re.search(r"\b(incline\w*|slope|face|hypotenuse|inclined)\b", q, re.I): return None
+    if re.search(r"\b(pulley|string|rope|thread|tied|spring|hanging|two blocks|blocks [a-c]|second block|another block|collid\w*|rough (floor|surface|table))\b", q, re.I):
+        return None                                   # more than one block on one wedge: the free physics system draws it all
+    qq = q.translate(_SUPR)
+    num = lambda rx: _numval(rx, qq)
+    th = num(r"(\d+(?:\.\d+)?)\s*(?:°|deg|degrees?)\b") or num(r"(?:θ|theta|angle)\s*(?:=|of|is)?\s*(\d+(?:\.\d+)?)")
+    M = num(r"(?:wedge|M)\s*(?:of\s*)?(?:mass\s*)?(?:M\s*)?(?:=|is|of)?\s*(\d+(?:\.\d+)?)\s*kg") or num(r"(\d+(?:\.\d+)?)\s*kg\s*wedge")
+    m = num(r"(?:block|m)\s*(?:of\s*)?(?:mass\s*)?(?:m\s*)?(?:=|is|of)?\s*(\d+(?:\.\d+)?)\s*kg") or num(r"(\d+(?:\.\d+)?)\s*kg\s*block")
+    mu = num(r"(?:μ|mu|coefficient of (?:static )?friction)\s*(?:=|is|of)?\s*(\d+(?:\.\d+)?)")
+    g = num(r"\bg\s*(?:=|is|as)\s*(\d+(?:\.\d+)?)") or 9.8
+    Fg = num(r"\bF\s*=\s*(\d+(?:\.\d+)?)\s*N") or num(r"force (?:of\s*)?(\d+(?:\.\d+)?)\s*N")
+    smooth_inc = not mu or re.search(r"\b(all surfaces|everything) (are |is )?(smooth|frictionless)|smooth (inclined )?face|smooth incline", q, re.I)
+    if smooth_inc: mu = 0
+    asks_hold = re.search(r"\b(does not|doesn'?t|do not|not) (slide|slip|move)|at rest (relative|with respect)|stationary relative|relative to the wedge|"
+                          r"(move|moves|moving) together|minimum (horizontal )?force|maximum (horizontal )?force|F ?_?min|F ?_?max", q, re.I)
+    pushes = re.search(r"\b(force|push\w*|pull\w*)\b[^.]*\b(on|to) the wedge|\bwedge (is|was) (pushed|pulled)|\bpushes the wedge|force F\b", q, re.I)
+    if not (asks_hold or pushes or re.search(r"\b(smooth|frictionless) (horizontal )?(floor|surface|table)|free to (move|slide)", q, re.I)): return None
+    symbolic = th is None or M is None or m is None
+    th = th or 30.0; M = M or 4.0; m = m or 1.0
+    t = math.radians(th); c, s_ = math.cos(t), math.sin(t)
+    if mu: Amin = g * (s_ - mu * c) / (c + mu * s_); Amax = g * (s_ + mu * c) / (c - mu * s_) if c - mu * s_ > 1e-9 else float("inf")
+    else: Amin = Amax = g * math.tan(t)
+    Fmin, Fmax = max(0.0, (M + m) * Amin), (M + m) * Amax
+    illus = " (illustrative numbers, since the question is in symbols: m = 1 kg, M = 4 kg, θ = 30°, g = 9.8 m/s²)" if symbolic else ""
+    if mu:
+        facts = (f"the block can stay at rest on the rough incline (μ = {mu:g}) only if the wedge's acceleration is between g(sinθ − μcosθ)/(cosθ + μsinθ) "
+                 f"= {_fmt(Amin, 3)} m/s² and g(sinθ + μcosθ)/(cosθ − μsinθ) = {'∞' if Amax == float('inf') else _fmt(Amax, 3)} m/s²; the whole system moves "
+                 f"together, so F = (M + m)a: F_min = {_fmt(Fmin, 2)} N, F_max = {'∞' if Fmax == float('inf') else _fmt(Fmax, 2)} N{illus}")
+        key = None if symbolic else _fmt(Fmin, 2)
+    else:
+        facts = (f"on the SMOOTH incline the block stays at rest relative to the wedge only when the wedge accelerates at exactly a = g tanθ"
+                 f" = {_fmt(Amin, 3)} m/s² (pseudo-force ma cosθ up the slope balances mg sinθ down it; equivalently N cosθ = mg and N sinθ = ma). "
+                 f"Block and wedge then move together, so F = (M + m)a = (M + m) g tanθ = {_fmt(Fmin, 2)} N, and N = mg/cosθ = {_fmt(m * g / c, 2)} N. "
+                 f"With a smooth incline there is only ONE such force: any smaller F and the block slides down, any larger and it slides up — so "
+                 f"F_min = (M + m) g tanθ{illus}")
+        key = None if symbolic else _fmt(Fmin, 2)
+    if not asks_hold and not pushes and Fg is None: Fg = 0.0          # nothing pushes the wedge: the block slides down and the wedge recoils
+    if Fg is not None and not asks_hold:                               # a given force (or none): solve both bodies as they are
+        A, qa, N = _wedge_solve(M, m, th, g, mu or 0, Fg)
+        facts = (f"with F = {_fmt(Fg, 2)} N on the wedge: the wedge accelerates at {_fmt(abs(A), 3)} m/s² to the {'left' if A > 0 else 'right'}, the block "
+                 f"{'stays at rest on it' if abs(qa) < 1e-9 else ('slides ' + ('up' if qa > 0 else 'down') + f' the incline at {_fmt(abs(qa), 3)} m/s² relative to the wedge')}, "
+                 f"and the normal force is N = {_fmt(N, 2)} N" + (f" (for no push: a_wedge = mg sinθ cosθ/(M + m sin²θ))" if not Fg and not mu else "") + illus)
+        key = None if symbolic else _fmt(abs(A), 2)
+        sim = {"model": "wedge", "params": {"M": M, "m": m, "theta": th, "g": g, "mu": mu or 0, "F": Fg, "s0": .62}, "vectors": ["mg", "N", "a"]}
+        return {"sim": sim, "facts": facts, "key": key, "unit": "m/s²", "wedge": True}
+    sim = {"model": "wedge", "params": {"M": M, "m": m, "theta": th, "g": g, "mu": mu or 0, "F": Fg if Fg is not None else -1, "s0": .55},
+           "vectors": ["mg", "N", "F"]}
+    return {"sim": sim, "facts": facts, "key": key, "unit": "N", "wedge": True}
+
 def auto_stack(q: str) -> dict | None:
     """Block A on block B on a floor, a horizontal force on one of them: works out the largest force for moving together and,
     for a given force, whether they slip and each acceleration — then builds that picture exactly."""
@@ -3561,6 +3777,62 @@ def make_scene(query: str, language: str, ctx: str = "", solution: str = "") -> 
                          "and a sim, graph or geometry that shows this exact problem.)", language, ctx, solution)
     return sc
 
+
+_NUMW = {"two": 2, "three": 3, "four": 4, "five": 5, "2": 2, "3": 3, "4": 4, "5": 5, "both": 2}
+def _system_feedback(cand: dict, query: str) -> str:
+    """Does the drawing hold what the question describes? A wedge, an incline, a pulley, a spring, a string, the right number of bodies,
+    a movable wedge drawn movable, nothing overlapping, and steps that point at parts that exist. Mistakes go back to the AI to fix."""
+    sd = cand.get("sim") if isinstance(cand, dict) and isinstance(cand.get("sim"), dict) else None
+    if not sd: return ""
+    q = query.lower(); errs = []
+    model = str(sd.get("model") or "")
+    many = re.search(r"\b(pulley|atwood|two blocks|three blocks|blocks? [a-c]\b|connected by|tied|string|rope|wedge of mass|free to (move|slide)|movable wedge|on top of|stacked)\b", q)
+    if model in ("incline", "projectile", "pendulum", "spring", "circular") and many and not re.search(r"\bsimple pendulum\b", q):
+        return (f"the question has several bodies or a link ({many.group(0)}) but model '{model}' can only show one body — "
+                "use model 'system' and draw every body, string, pulley and surface where it really is")
+    if model != "system": return ""
+    sy = sd.get("system") if isinstance(sd.get("system"), dict) else (sd.get("params") if isinstance(sd.get("params"), dict) else sd)
+    raw = [b for b in (sy.get("bodies") or []) if isinstance(b, dict)]
+    bad = sorted({str(b.get("shape")) for b in raw if b.get("shape") and str(b["shape"]).lower().strip() not in SYS_SHAPES | set(SYS_ALIAS)})
+    if bad: errs.append(f"unknown shapes {bad[:4]} — use box, circle, rod, point, wedge, or polygon with 'pts' (world points) for any other outline")
+    out = sanitize_system(sy, query)
+    if not out: return "the system has no valid bodies — give each body an id, shape, mass and position in metres"
+    B, L, S = out["bodies"], out["links"], out["surfaces"]
+    sloped = [f for f in S if abs(f["to"][1] - f["from"][1]) > 1e-3 and abs(f["to"][0] - f["from"][0]) > 1e-3]
+    polys = [b for b in B if b["shape"] == "polygon"]
+    if re.search(r"\bwedge\b", q) and not polys:
+        errs.append("the question has a wedge but your drawing has none — add it as a body: {\"id\":\"W\",\"shape\":\"wedge\",\"m\":M,\"x\":left end of base,"
+                    "\"y\":0,\"w\":base,\"theta\":angle,\"rise\":\"right\"} (or 'pts' with its corners) and rest the block on its slope")
+    elif re.search(r"\b(incline\w*|inclined plane|ramp|slope)\b", q) and not polys and not sloped:
+        errs.append("the question has an incline but your drawing has no slope — add a sloped surface or a 'wedge' body and put the block on it, turned to its angle")
+    if re.search(r"\bwedge\b", q) and polys and re.search(r"\b(wedge of mass|mass (of the )?wedge|smooth (horizontal )?(floor|surface|table)|free to (move|slide)|frictionless (floor|surface|table)|wedge (moves|slides|recoils))\b", q) \
+            and all(b.get("fixed") for b in polys):
+        errs.append("the wedge can move (it has a mass and the floor is smooth) — make it a free body (\"fixed\":false) standing on the floor")
+    if re.search(r"\bpulleys?\b|\batwood\b", q) and not any(l["type"] == "pulley" for l in L):
+        errs.append("the question has a pulley but your drawing has none — add a link of type 'pulley' with its 'pulley' point, joining the two bodies")
+    if re.search(r"\bsprings?\b", q) and not any(l["type"] == "spring" for l in L):
+        errs.append("the question has a spring but your drawing has none — add a link of type 'spring' with k")
+    if re.search(r"\b(string|rope|thread|cord|tied|connected by)\b", q) and not any(l["type"] in ("string", "pulley", "rod") for l in L):
+        errs.append("the question has a string but your drawing has none — add a 'string' (or 'pulley') link between the bodies it joins")
+    if re.search(r"\b(roll\w*|ball|sphere|cylinder|disc|disk|wheel|ring)\b", q) and not any(b["shape"] not in ("box", "block", "polygon", "rod", "plank", "beam") for b in B):
+        errs.append("the question has a round body (ball/cylinder/disc/ring) but you drew only blocks — use shape circle/disc/sphere/ring")
+    m = re.search(r"\b(two|three|four|five|both|[2-5])\s+(blocks|masses|bodies|boxes|balls|spheres|particles|objects|carts|trolleys)\b", q)
+    need = _NUMW.get(m.group(1), 0) if m else len(set(re.findall(r"\bm_?([1-5])\b|\bm([₁₂₃₄₅])", q)))
+    movers = [b for b in B if not (b.get("fixed") and b["shape"] == "polygon")]
+    if need and len(movers) < need: errs.append(f"the question has {need} bodies but your drawing has {len(movers)} — draw every one of them")
+    for i, a in enumerate(B):                                         # boxes that sit inside each other
+        for b in B[i + 1:]:
+            if a["shape"] in ("box", "block") and b["shape"] in ("box", "block") and not a.get("angle") and not b.get("angle"):
+                ox = min(a["x"] + a.get("w", .5) / 2, b["x"] + b.get("w", .5) / 2) - max(a["x"] - a.get("w", .5) / 2, b["x"] - b.get("w", .5) / 2)
+                oy = min(a["y"] + a.get("h", .5) / 2, b["y"] + b.get("h", .5) / 2) - max(a["y"] - a.get("h", .5) / 2, b["y"] - b.get("h", .5) / 2)
+                if ox > .05 and oy > .05: errs.append(f"bodies {a['id']} and {b['id']} overlap — place them side by side or one on top of the other")
+    ids = {b["id"] for b in B} | {l["id"] for l in L} | {f["id"] for f in S} | {f["id"] for f in out["forces"]} | {"angle", "pulley", "floor", "slope", "status"}
+    for j, st in enumerate(cand.get("steps") or []):
+        sh = str(st.get("show") or "") if isinstance(st, dict) else ""
+        if sh and not re.match(r"^L\d+$", sh) and sh not in ids and not SYS_VEC.match(sh) and not re.match(r"^(rough_|mark|angle_)", sh):
+            errs.append(f"step {j+1} shows '{sh}', which is not a body, link, surface or force id ({', '.join(sorted(ids))[:120]})")
+    return "; ".join(list(dict.fromkeys(errs))[:6])
+
 def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") -> dict | None:
     system = (f"You are an excellent maths teacher making a short animated visual explanation. Today is {today_str()}.\n"
               "Reply with ONLY JSON:\n"
@@ -3613,6 +3885,15 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
               "tension, normal reaction and friction itself; vectors ids can name one body, e.g. 'T_s', 'N_A', 'mg_B', and 'components' "
               "shows force components (along/perpendicular to a ramp). Begin on the free-body diagram (forces only), then say when it "
               "starts moving. Never draw a system with fewer bodies than the question has.\n"
+              "DRAW WHAT THE QUESTION HAS, FREELY: a body can be ANY rigid outline — wedges, inclined blocks, ramps that move, steps, "
+              "trapezia, prisms: {\"id\":\"W\",\"shape\":\"wedge\",\"m\":4,\"x\":-1.2,\"y\":0,\"w\":2.4,\"theta\":30,\"rise\":\"right\"} "
+              "(x = left end of its base, y = base height) or {\"shape\":\"polygon\",\"pts\":[[0,0],[2.4,0],[2.4,1.39]]} with the "
+              "corners in metres (world points; convex — make a concave object from several bodies). A wedge with a mass on a smooth "
+              "floor is a FREE body (it recoils / is pushed); a ramp fixed to the ground is \"fixed\":true. Put a block on the slope at "
+              "its real place — the page turns it to the slope and rests it on the face, and the physics (normal reaction on the "
+              "slope, the wedge's recoil, friction between them) is simulated exactly. Every object in the question must be in the "
+              "picture: wedge, incline, pulley, spring, string, each block and ball — the page checks and sends it back if one is "
+              "missing or drawn wrong.\n"
               "A force that acts only for a while (\"acts for 4 s and is then removed\"): add \"t_off\":4 (and \"t_on\" for one that "
               "starts later) — the arrow disappears at that moment and the motion changes exactly. "
               "Speed-dependent forces: {\"id\":\"R\",\"on\":\"A\",\"drag\":8,\"label\":\"R = −8v\"} is F = −k v (drag2 is −k v|v|, air "
@@ -3774,7 +4055,22 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
               "high, x right, y DOWN; keep everything inside 20..620 × 40..370 and leave room for labels; no two objects on top of each "
               "other unless meant. Each object: {\"id\":\"short_id\",\"type\":…,\"names\":[\"words the voice will use for it\"],…}. Types: "
               "rect{x,y,w,h,color,fill,label}, circle{x,y,r}, ellipse{x,y,rx,ry}, line/wire{x,y,x2,y2,dash,move:{flow:true}}, "
-              "curve{pts:[[x,y]…],closed}, arrow{x,y,x2,y2,label} (forces, velocities, current, directions), text{x,y,text,size}, "
+              "curve{pts:[[x,y]…],closed}, polygon{pts:[[x,y]…],fill,label,angle} (ANY outline you need — wedges, ramps, prisms, "
+              "containers, vessels, landscapes, apparatus; up to 80 points), path{d:'M10,20 C…' an SVG path in frame units, x,y offset, "
+              "angle} for smooth outlines (flasks, lenses, organs, curved tracks), arc{x,y,r,a1,a2 degrees clockwise from +x,label:'θ'} "
+              "to mark angles, arrow{x,y,x2,y2,label} (forces, velocities, current, directions), text{x,y,text,size}, "
+              "APPARATUS drawn properly — use these, never a hand-made path: flask{x centre,y base,w,h,kind:conical|round|volumetric,"
+              "level 0–1,fill} (level glides: liquid rises/falls), testtube{x centre,y top,w,h,level,fill}, burette{x centre,y top,h,level,"
+              "on:true opens the tap and it drips}, beaker. LIGHT that really refracts: give a glass shape (polygon / rect / circle) "
+              "\"ri\": its refractive index (1.5 glass, 1.33 water) and add ray{x,y,angle (degrees, 0 = right, 90 = down),white:true "
+              "for white light, or wl in nm,label}; the page traces it EXACTLY — Snell's law at every face, total internal reflection, "
+              "and white light spreading into violet…red (dispersion) — and grows it from the source. So a prism is a polygon with ri "
+              "plus a white ray aimed at one face; changing the ray's angle in a step re-traces it live. Aim with \"aim\":[x,y] (a point "
+              "the ray heads for) instead of guessing an angle. Prism set-up that shows the spectrum: apex up, the ray coming from the "
+              "left rising slightly (about 10–15° up toward the middle of the left face) so it crosses to the right face and fans out "
+              "violet (bent most) to red; a ray that meets a face beyond the critical angle reflects inside instead — use that on "
+              "purpose for total internal reflection. A line with \"mirror\":true reflects rays (plane mirrors, periscopes); a line with "
+              "\"stop\":true (or id 'screen') catches them — put a screen where the spectrum lands. "
               "label{x,y,text} (a boxed tag), battery/resistor/capacitor/switch{on}/bulb{glow 0–1}/coil{n turns} drawn BETWEEN "
               "(x,y) and (x2,y2) so a circuit is a closed loop of these plus wires, meter{x,y,text:'A'|'V'|'G'}, magnet{x,y,w,h,angle}, "
               "charge{x,y,q (+ or − number),r}, field{charges:[ids]} (the page TRACES the real electric/magnetic field lines from those "
@@ -3837,7 +4133,7 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
            (f"\n\nA careful worked solution (already checked). Build the visual explanation from it — same set-up, same "
             f"numbers, same final answer (only change something if it is definitely wrong):\n{solution[:5000]}" if solution else "")
     # when the simulator can work the problem exactly, the explanation must agree with it
-    pend = auto_pendulum(query) or auto_stack(query) or auto_train(query)
+    pend = auto_pendulum(query) or auto_wedge(query) or auto_stack(query) or auto_train(query)
     pre = None if pend else auto_motion(query)
     key = None; key_unit = "m"
     if pend:
@@ -3848,6 +4144,17 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
                  "field; vectors: T, mg, qE (the extra force — electric force or pseudo-force), geff (effective gravity, dashed), v, a. "
                  "Teach: why the bob tilts (qE and mg add to an effective weight), the equilibrium angle, then why the period uses g_eff."
                  if pend["sim"]["model"] == "pendulum" else
+                 "\n\nEXACT RESULTS worked out by the simulator (your board, steps, explain and answer MUST agree with these): " + pend["facts"] +
+                 ". THE PICTURE is already built — use model 'wedge' (do not draw your own): the wedge on a smooth floor, the block on its "
+                 "incline, the force F pushing the wedge to the left; the page solves both bodies exactly and the camera rides with the wedge. "
+                 "Parts for 'show': wedge, block, slope, angle, F, N, mg, Nx (N sinθ), Ny (N cosθ), ma (pseudo-force on the block in the "
+                 "wedge's frame), a (the acceleration), f (friction), status (what the block is doing relative to the wedge). Step 'sim' may use "
+                 "{\"do\":\"pause\",\"vectors\":[\"mg\",\"N\"]} for the free-body diagram, {\"do\":\"play\",\"vectors\":[\"mg\",\"N\",\"F\",\"a\"]} "
+                 "to let it move, and \"F\": a multiple of F_min to show what a different force does (0.6 → the block slides down, 1.4 → it "
+                 "slides up, then 1 again). Teach in order: the free-body diagram of the block (only mg and N on a smooth incline), why N "
+                 "must have a horizontal part to give the block the wedge's acceleration, N cosθ = mg and N sinθ = ma ⇒ a = g tanθ, then the "
+                 "whole system F = (M + m)a. Use the question's symbols in the answer (e.g. F_min = (M + m) g tanθ)."
+                 if pend["sim"]["model"] == "wedge" else
                  "\n\nEXACT RESULTS worked out by the simulator (your board, steps, explain and answer MUST agree with these — every "
                  "number): " + pend["facts"] + ". THE PICTURE is already built: the upper block resting on a long lower block on the floor, "
                  + ("a row of blocks on the floor, " + ("touching; when paused they pull apart a little so each block's own forces "
@@ -3888,12 +4195,15 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
         d = cand
         if attempt == 0:                                    # a reaction mechanism must be chemically right: balanced, every arrow real
             mfb = _mech_feedback(cand)
-            fb = mfb or _canvas_feedback(cand) or _scene3d_feedback(cand)
+            sfb = "" if pend else _system_feedback(cand, query)
+            fb = mfb or _canvas_feedback(cand) or _scene3d_feedback(cand) or sfb
             if fb:
                 print(f"[scene] needs fixing: {fb[:300]}")
                 user += ("\n\nYOUR ANIMATION HAS MISTAKES — fix them and reply with the complete JSON again: " + fb + "." +
                          (" Check every SMILES (correct hydrogens and charges), use the same atom number for the same atom in "
                           "every stage, and make each stage's arrows produce exactly the next stage." if mfb else
+                          " Draw every object of the question as it really is and where it really is (shapes, surfaces, links, sizes in "
+                          "metres), rest each body on what holds it, and point steps only at ids you defined." if sfb else
                           " Use only object ids you defined, keep everything inside the 640×400 frame, and let every step change the picture."))
                 continue
         if key and attempt == 0:
@@ -3969,6 +4279,12 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
         print(f"[scene] the AI drew a {sim['model']} for a different problem — using the motion described instead"); sim = None
     if pend and pend["sim"]["model"] == "system":
         sim = json.loads(json.dumps(pend["sim"])); kind = "sim"
+    elif pend and pend.get("wedge"):                     # a block on a movable wedge: the exact wedge model, whatever the AI drew
+        sim = json.loads(json.dumps(pend["sim"])); kind = "sim"
+        sim["facts"] = pend["facts"]
+        sim["autocalc"] = [{"f": "a = g\\tan\\theta", "q": "a", "u": "m/s²"}, {"f": "F_{min} = (M+m)\\,a", "q": "Fmin", "u": "N"},
+                           {"f": "N = mg/\\cos\\theta", "q": "N", "u": "N"}] if not pend["sim"]["params"]["mu"] else \
+                          [{"f": "F_{min}", "q": "Fmin", "u": "N"}, {"f": "F_{max}", "q": "Fmax", "u": "N"}, {"f": "a", "q": "a", "u": "m/s²"}]
     elif pend:                                           # exactly as the question says, whatever the AI drew
         sim = json.loads(json.dumps(pend["sim"])); kind = "sim"
         sim["facts"] = pend["facts"]; sim["key"] = pend["key"]
@@ -4021,6 +4337,7 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
             except Exception: pass
             if a.get("until") in spec[2]: act["until"] = a["until"]
             if isinstance(a.get("vectors"), list): act["vectors"] = [v for v in a["vectors"] if v in spec[3]][:6]
+            if sim["model"] == "wedge" and a.get("F") is not None: act["F"] = _num(a.get("F"), 0, 5, 1)
             if act: o["sim"] = act
         cl = st.get("calc")
         if sim and isinstance(cl, list):
