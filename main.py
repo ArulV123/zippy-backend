@@ -2303,11 +2303,18 @@ PHYS_RE = re.compile(r'\b(pendulum|oscillat\w*|swing\w*|bob|simple harmonic|shm|
                      r'lens(es)?|mirrors?|ray diagram|image formation|focal length|refraction|reflection|convex|concave|magnification|'
                      r'motion|speed|gravity|weight)\b', re.I)
 TEACH_RE = re.compile(r'\b(explain|how|why|what is|what are|understand|teach|meaning|doubt|help me)\b', re.I)
-NOT_MATH_RE = re.compile(r'\b(heart|cell|flower|plant|leaf|eye|ear|brain|kidney|lungs?|digestive|neuron|atom model|circuit diagram|map of|'
+NOT_MATH_RE = re.compile(r'\b(heart|cell|flower|plant|leaf|eye|ear|brain|kidney|lungs?|digestive|neuron|circuit diagram|map of|'
                          r'poem|story|essay|letter|history|war|code|program|python|javascript|html|image of|photo)\b', re.I)
 
 def scene_wanted(q: str) -> bool:
-    if NOT_MATH_RE.search(q): return False
+    if NOT_MATH_RE.search(re.sub(r"\b(unit|daniell|galvanic|voltaic|electrochemical|electrolytic|fuel|dry|solar|concentration|primary|secondary|"
+                                 r"leclanche|mercury|lead[- ]acid|photo ?electric|photovoltaic) cells?\b", " ", q, flags=re.I)): return False
+    if re.search(r"\b(" + _ATOM_RE + "|" + _MO_RE + "|" + _WAVE_RE + r")\b", q, re.I) and (TEACH_RE.search(q) or VIS_ASK_RE.search(q) or SOLVE_RE.search(q) or
+            re.search(r"\b(models?|theory|experiment|show|draw|find|calculate|compare|why|fail\w*|limitations?|drawbacks?|postulates?|bond order|using|predict\w*|diagram|series|magnetic)\b", q, re.I)):
+        return True                                                    # atom models, MO theory, waves & light: always animated
+    if re.search(r"\b(" + _CV_SEC + r")\b", q, re.I) and (TEACH_RE.search(q) or VIS_ASK_RE.search(q) or SOLVE_RE.search(q) or
+            re.search(r"\b(show|draw|find|calculate|compare|why|how|working|principle|construction|derive|state)\b", q, re.I)):
+        return True                                                    # any other physics / chemistry concept: a custom animation
     model_word = re.search(r'\b(pendulum|oscillat\w*|swing\w*|bob|simple harmonic|shm|spring|projectile|thrown|launched|trajectory|'
                            r'free fall|inclined? plane|incline|block on|friction|circular motion|centripetal|revolv\w*|orbit\w*|'
                            r'lens(es)?|mirrors?|ray diagram|image formation|focal length|magnification|blocks?|pulley|atwood|string|'
@@ -2316,8 +2323,8 @@ def scene_wanted(q: str) -> bool:
                            r'free[- ]body|fbd|components?|precess\w*|gyroscope|spinning top|\btop\b|cone|axle|3d|three[- ]dimension\w*|'
                            r'angular momentum|rolling without slipping|'
                            r'lone pairs?|vsepr|bond angles?|molecular (shape|geometry)|shape of|geometry of|hybridi[sz]\w*|sp[23]d?\d?|'
-                           r'dipole moments?|benzene|aromatic\w*|resonance|delocali[sz]\w*|orbitals?|d[- ]?z2|dz²|'
-                           r'(meth|eth|prop|but|pent|hex|hept|oct|cyclo\\w*)(ane|ene|yne|anol|anal|anone|anoic acid|ylamine|yl ?benzene|yl ?amine)|methyl\\w*|ethyl\\w*|toluene|xylene|phenol|aniline|anisole|aspirin|benzoic|benzaldehyde|acetophenone|nitrobenzene|chlorobenzene|styrene|naphthalene|anthracene|pyridine|pyrrole|furan|thiophene|glucose|fructose|urea|chloroform|acetone|acetic acid|formic acid|carboxylic|aldehyde|ketone|ester|ether|amine|amide|nitrile|alcohol|functional groups?|structural formula|structure of|organic compound|uncertaint\\w*|heisenberg|electron (cloud|position|density)|position of (an |the )?electron|probability (cloud|density)|wave ?function|wave packet|de broglie|quantum (model|mechanic\\w*|number)|orbital (shape|picture)|bohr|'
+                           r'mechanism\w*|sn ?1|sn ?2|\be1\b|\be2\b|e1cb|nucleophil\w*|electrophil\w*|curved arrows?|curly arrows?|arrow pushing|electron (pushing|flow|movement)|carbocation\w*|carbanion\w*|leaving group|substitution reaction|elimination reaction|addition reaction|esterification|saponification|hydrolysis|halogenation|nitration|sulphonation|sulfonation|friedel|aldol|cannizzaro|grignard|markovnikov|zaitsev|saytzeff|dehydration of|how does .{1,40} react|reaction of|dipole moments?|benzene|aromatic\w*|resonance|delocali[sz]\w*|orbitals?|d[- ]?z2|dz²|'
+                           r'(meth|eth|prop|but|pent|hex|hept|oct|cyclo\w*)(ane|ene|yne|anol|anal|anone|anoic acid|ylamine|yl ?benzene|yl ?amine)|methyl\w*|ethyl\w*|toluene|xylene|phenol|aniline|anisole|aspirin|benzoic|benzaldehyde|acetophenone|nitrobenzene|chlorobenzene|styrene|naphthalene|anthracene|pyridine|pyrrole|furan|thiophene|glucose|fructose|urea|chloroform|acetone|acetic acid|formic acid|carboxylic|aldehyde|ketone|ester|ether|amine|amide|nitrile|alcohol|functional groups?|structural formula|structure of|organic compound|uncertaint\w*|heisenberg|electron (cloud|position|density)|position of (an |the )?electron|probability (cloud|density)|wave ?function|wave packet|de broglie|quantum (model|mechanic\w*|number)|orbital (shape|picture)|bohr|'
                            r'bernoulli|venturi|continuity equation|torricelli|efflux|buoyan\w*|archimedes|floats?|floating|'
                            r'viscosity|viscous|terminal velocity|stokes|isothermal|adiabatic|isobaric|isochoric|carnot|'
                            r'piston|p-?v (diagram|graph)|first law of thermodynamics|ideal gas)\b', q, re.I)
@@ -2336,6 +2343,7 @@ def scene_wanted(q: str) -> bool:
                                re.search(r'\b(find|calculate|how|why|what|which|compare|show|zero|maximum|minimum|draw|true|correct|statements?|determine|evaluate|compute|generate|create|make|build|structure|explain|visuali[sz]e|model)\b', q, re.I)))
                               or VIS_ASK_RE.search(q)):
         return True
+    if VIS_ASK_RE.search(q) and MATHY_RE.search(q): return True       # any maths / chemistry asked for "with animation"
     if not VIS_MATH_RE.search(q): return False
     return bool(SOLVE_RE.search(q) or TEACH_RE.search(q) or VIS_ASK_RE.search(q) or
                 re.search(r"\b(integrat\w*|differentiat\w*|derivative|graph|plot|sketch|area|maxim\w*|minim\w*|limit|find|height|length|distance)\b", q, re.I))
@@ -2363,6 +2371,17 @@ SIM_SPEC = {   # model: (parameters with safe ranges, ids you can point at, even
                     "r": (0.05, 30, 2), "eta": (0.0003, 50, 1.5)},
                    ["v1", "v2", "P1", "P2", "A1", "A2", "throat", "dh", "hole", "jet", "range", "h", "surface", "block", "sub",
                     "mg", "B", "ball", "W", "Fv", "vt", "v"], ["rest", "bottom", "land"], ["v", "v1", "v2", "mg", "B", "Fv", "W"]),
+    "atom":       ({"Z": (1, 3, 1), "ni": (2, 6, 3), "nf": (1, 5, 2)},
+                   ["nucleus", "electron", "photon", "spectrum", "line", "ladder", "jump", "n1", "n2", "n3", "n4", "atom", "setup", "count", "star",
+                    "predict", "sphere", "waves", "path", "time", "co", "co2", "ratio", "fail", "solid", "beam", "alpha", "atomA", "atomB"],
+                   ["combine", "through", "bounce", "crash", "absorb", "emit"], ["predict", "spectrum", "ladder", "waves"]),
+    "mo":         ({}, ["sigma1s", "sigma1s_star", "sigma2s", "sigma2s_star", "pi2p", "sigma2p", "pi2p_star", "sigma2p_star", "bo", "mag", "vbt",
+                        "aoA", "aoB", "e"], ["filled"], ["shapes", "vbt", "ao"]),
+    "wave":       ({"n": (1, 8, 3), "L": (0.05, 20, 1), "v": (1, 2000, 100), "lam": (100, 1200, 550), "d": (0.005, 5, 0.2), "D": (0.1, 10, 1),
+                    "phi": (0.5, 8, 2.3), "I": (0.2, 3, 1)},
+                   ["string", "node", "antinode", "lambda", "components", "h1", "h2", "h3", "h4", "formula", "source", "slits", "waves", "screen",
+                    "pattern", "bright", "dark", "beta", "photons", "light", "photon", "metal", "electron", "graph", "threshold", "KE", "classical"],
+                   ["eject", "built"], ["components", "photons", "paths", "classical", "graph"]),
     "thermo":     ({"n": (0.01, 100, 1), "T1": (20, 5000, 300), "T2": (20, 5000, 600), "V1": (0.05, 5000, 10), "V2": (0.05, 5000, 20),
                     "gamma": (1.05, 1.8, 1.4)},
                    ["gas", "piston", "heat", "wall", "curve", "point", "W", "pv"], ["end"], ["W", "Q", "particles"])
@@ -2484,7 +2503,7 @@ def _support(sy: dict, query: str) -> None:
 SPACE_SHAPES = {"disc", "disk", "ring", "hoop", "sphere", "shell", "cylinder", "cone", "rod", "point"}
 SPACE_VEC = re.compile(r'^(w|W|Wt|L|Lz|Lcm|Lco|vcm|tau|v)$')
 
-MOL_LAYERS = {"lp", "angle", "dipole", "bonddip", "hybrid", "labels", "kekule", "ring", "porb", "pi", "current", "length", "nodes", "axes", "hydrogens"}
+MOL_LAYERS = {"repel", "lp", "angle", "dipole", "bonddip", "hybrid", "labels", "kekule", "ring", "porb", "pi", "current", "length", "nodes", "axes", "hydrogens"}
 
 # Organic compounds: a name becomes a SMILES string (common ones here, any other from PubChem — free, no key), and the page
 # builds the whole molecule from it: skeleton, every hydrogen, aromatic rings, functional groups.
@@ -2557,11 +2576,182 @@ def _is_organic(item: str) -> bool:
     m = re.findall(r"C(\d*)(?![a-z])", t)
     return bool(m) and sum(int(x or 1) for x in m) >= 2
 MOL_ORBS = {"s", "px", "py", "pz", "dxy", "dyz", "dxz", "dx2-y2", "dz2", "sp", "sp2", "sp3", "sp3d", "sp3d2"}
+# ── Reaction mechanisms: stages of species (SMILES with atom-map numbers) and the curved arrows that turn each stage into
+#    the next. Checked here like a teacher would: atoms and charge balance, every arrow starts on electrons that exist,
+#    and every bond that forms or breaks has its arrow. The page animates the arrows and glides the atoms. ──
+_MECH_TOK = re.compile(r'\[[^\]]+\]|Br|Cl|[BCNOPSFIbcnops*]|%\d\d|\d|[=#$:/\\.()\-]')
+_MECH_BR = re.compile(r'^\[(\d*)([A-Z][a-z]?|[a-z]{1,2}|\*)(@{0,2}(?:TH\d|AL\d|SP\d|TB\d+|OH\d+)?)(?:H(\d*))?([+-]+\d*)?(?::(\d+))?\]$')
+_MECH_VAL = {"B": 3, "C": 4, "N": 3, "O": 2, "P": 3, "S": 2, "F": 1, "Cl": 1, "Br": 1, "I": 1, "Si": 4, "Se": 2}
+_MECH_VE = {"H": 1, "B": 3, "C": 4, "N": 5, "O": 6, "P": 5, "S": 6, "F": 7, "Cl": 7, "Br": 7, "I": 7, "Si": 4, "Se": 6}
+
+def _mech_graph(smi: str) -> dict | None:
+    """A SMILES string → atoms (element, charge, hydrogens, map number) and bonds — hydrogens counted the same way the page draws them."""
+    smi = str(smi or "").strip()
+    toks = _MECH_TOK.findall(smi)
+    if not smi or "".join(toks) != smi or len(toks) > 200: return None
+    atoms, bonds, stack, ring, prev, pend = [], {}, [], {}, None, None
+    def bond(i, j, o):
+        if i is None or i == j: return False
+        bonds[(min(i, j), max(i, j))] = o; return True
+    for t in toks:
+        if t == "(":
+            if prev is None: return None
+            stack.append(prev)
+        elif t == ")":
+            if not stack: return None
+            prev = stack.pop()
+        elif t == ".": prev, pend = None, None
+        elif t in ("-", "=", "#", "$", ":", "/", "\\"): pend = {"-": 1, "=": 2, "#": 3, "$": 3, ":": 1.5, "/": 1, "\\": 1}[t]
+        elif t[0].isdigit() or t[0] == "%":
+            n = int(t.lstrip("%"))
+            if prev is None: return None
+            if n in ring:
+                j, o = ring.pop(n)
+                ar = atoms[j]["ar"] and atoms[prev]["ar"]
+                if not bond(prev, j, pend or o or (1.5 if ar else 1)): return None
+            else: ring[n] = (prev, pend)
+            pend = None
+        else:
+            if t.startswith("["):
+                m = _MECH_BR.match(t)
+                if not m: return None
+                el, ch = m.group(2), m.group(5) or ""
+                q = (ch.count("+") - ch.count("-")) if not re.search(r"\d", ch) else (1 if ch[0] == "+" else -1) * int(re.sub(r"\D", "", ch))
+                a = {"el": el[0].upper() + el[1:], "ar": el.islower(), "q": q, "mp": int(m.group(6)) if m.group(6) else None,
+                     "h": (int(m.group(4) or 1) if m.group(4) is not None else 0),
+                     "implicit": bool(m.group(6)) and not q and not m.group(1) and not m.group(3) and m.group(4) in (None, "0")
+                                 and el not in ("F", "Cl", "Br", "I")}   # [C:4] → normal valence (as the page does); [Cl:1] alone is a Cl atom / radical
+            else:
+                a = {"el": t[0].upper() + t[1:], "ar": t.islower(), "q": 0, "mp": None, "h": 0, "implicit": True}
+            if a["el"] == "*": return None
+            atoms.append(a); i = len(atoms) - 1
+            if prev is not None: bond(prev, i, pend or (1.5 if a["ar"] and atoms[prev]["ar"] else 1))
+            prev, pend = i, None
+    if ring or stack or not atoms: return None
+    ordsum = [0.0] * len(atoms)
+    for (i, j), o in bonds.items(): ordsum[i] += o; ordsum[j] += o
+    for i, a in enumerate(atoms):
+        if a["implicit"] and a["el"] in _MECH_VAL:
+            a["h"] = max(0, round(_MECH_VAL[a["el"]] - ordsum[i]))
+        a["ord"] = ordsum[i]
+    return {"atoms": atoms, "bonds": bonds}
+
+def _mech_end(v, kind: str):
+    """'lp:3' | '3-5' | '5' (or a dict / list) → ('lp', 3) | ('bond', 3, 5) | ('atom', 5)"""
+    if isinstance(v, dict):
+        if v.get("lp") is not None: v = f"lp:{v['lp']}"
+        elif v.get("bond"): v = "-".join(str(x) for x in v["bond"][:2])
+        elif v.get("atom") is not None: v = str(v["atom"])
+    if isinstance(v, (list, tuple)):
+        if v and str(v[0]).lower() in ("lp", "bond", "atom"):                  # ['lp', 5] / ['bond', 2, 3] / ['atom', 3]
+            v = f"lp:{v[1]}" if str(v[0]).lower() == "lp" and len(v) > 1 else "-".join(str(x) for x in v[1:3])
+        else: v = "-".join(str(x) for x in v[:2])
+    s = re.sub(r"\s", "", str(v or "")).lower()
+    m = re.match(r"^(?:lp|lonepair|pair)[:_]?(\d{1,3})$", s)
+    if m: return ("lp", int(m.group(1))) if kind == "from" else ("atom", int(m.group(1)))
+    m = re.match(r"^(?:bond[:_]?)?(\d{1,3})[-–=_,](\d{1,3})$", s)
+    if m and m.group(1) != m.group(2): return ("bond", int(m.group(1)), int(m.group(2)))
+    m = re.match(r"^(?:atom[:_]?)?(\d{1,3})$", s)
+    if m: return ("atom", int(m.group(1)))
+    return None
+
+def _sanitize_mechanism(md: dict) -> dict | None:
+    stages = []
+    for st in (md.get("stages") or md.get("steps") or [])[:6]:
+        if not isinstance(st, dict): continue
+        mols = []
+        for m in (st.get("mols") or st.get("species") or st.get("molecules") or [])[:4]:
+            name, sm = (str(m.get("name") or "").strip(), str(m.get("smiles") or "").strip()) if isinstance(m, dict) else ("", str(m or "").strip())
+            if not _mech_graph(sm):
+                sm = smiles_for(name) if name else None                  # a name alone still draws (without arrow targets)
+                if not sm or not _mech_graph(sm): continue
+            mols.append({"name": name[:40], "smiles": sm})
+        if not mols: continue
+        maps = {a["mp"] for m in mols for a in (_mech_graph(m["smiles"]) or {"atoms": []})["atoms"] if a["mp"] is not None}
+        arrows = []
+        for a in (st.get("arrows") or [])[:6]:
+            if not isinstance(a, dict): continue
+            f, t = _mech_end(a.get("from"), "from"), _mech_end(a.get("to"), "to")
+            if not f or not t or f[0] == "atom" or t[0] == "lp": continue
+            if not all(x in maps for x in f[1:] + t[1:]): continue
+            arrows.append({"from": list(f), "to": list(t), **({"fish": True} if a.get("fish") or a.get("half") or a.get("radical") else {})})
+        stages.append({"label": str(st.get("label") or st.get("title") or "").strip()[:60], "mols": mols, "arrows": arrows})
+    if not stages: return None
+    v = [x for x in (md.get("vectors") or md.get("layers") or []) if isinstance(x, str) and x in MOL_LAYERS][:8]
+    return {"mode": "mechanism", "stages": stages, "vectors": v or ["lp"]}
+
+def _mech_check(stages: list) -> list:
+    """Mistakes a chemistry teacher would mark: unbalanced atoms or charge, arrows that start on nothing,
+    bonds that form or break without an arrow (or arrows that do nothing)."""
+    from collections import Counter
+    errs, info = [], []
+    for si, st in enumerate(stages):
+        F, Q, maps, B = Counter(), 0, {}, {}
+        for m in st["mols"]:
+            g = _mech_graph(m["smiles"])
+            if not g: errs.append(f"stage {si+1}: SMILES {m['smiles']} is not valid"); continue
+            for a in g["atoms"]:
+                F[a["el"]] += 1; F["H"] += a["h"]; Q += a["q"]
+                if a["mp"] is not None:
+                    if a["mp"] in maps: errs.append(f"stage {si+1}: atom number {a['mp']} is used twice")
+                    maps[a["mp"]] = a
+            for (i, j), o in g["bonds"].items():
+                a, b = g["atoms"][i]["mp"], g["atoms"][j]["mp"]
+                if a is not None and b is not None: B[(min(a, b), max(a, b))] = o
+        info.append((F, Q, maps, B))
+    fmt = lambda F: "".join(f"{k}{F[k] if F[k] > 1 else ''}" for k in sorted(F) if F[k])
+    for si in range(len(stages) - 1):
+        (F1, Q1, M1, B1), (F2, Q2, M2, B2) = info[si], info[si + 1]
+        if F1 != F2: errs.append(f"atoms do not balance between stage {si+1} ({fmt(F1)}) and stage {si+2} ({fmt(F2)}) — "
+                                 f"list every species in every stage, spectators and counter-ions too")
+        if Q1 != Q2: errs.append(f"total charge changes from {Q1:+d} (stage {si+1}) to {Q2:+d} (stage {si+2})")
+        for mp in set(M1) & set(M2):
+            if M1[mp]["el"] != M2[mp]["el"]: errs.append(f"atom number {mp} is {M1[mp]['el']} in stage {si+1} but {M2[mp]['el']} in stage {si+2}")
+        exp = Counter()
+        for a in stages[si]["arrows"]:
+            w = .5 if a.get("fish") else 1
+            if a["from"][0] == "bond":
+                k = (min(a["from"][1:]), max(a["from"][1:]))
+                if k not in B1: errs.append(f"stage {si+1}: an arrow starts on bond {k[0]}-{k[1]}, but those atoms are not bonded")
+                exp[k] -= w
+            if a["from"][0] == "lp":
+                x = M1.get(a["from"][1])
+                if x and x["el"] in _MECH_VE and (_MECH_VE[x["el"]] - x["q"] - x["ord"] - x["h"]) < 2 - (1 if a.get("fish") else 0):
+                    errs.append(f"stage {si+1}: atom {a['from'][1]} ({x['el']}) has no lone pair for the arrow to start from")
+            if a["to"][0] == "bond": exp[(min(a["to"][1:]), max(a["to"][1:]))] += w
+        both = set(M1) & set(M2)
+        for k in set(B1) | set(B2):
+            if k[0] not in both or k[1] not in both: continue
+            d = B2.get(k, 0) - B1.get(k, 0)
+            e = exp.get(k, 0)
+            if e > 0 and d <= .25: errs.append(f"stage {si+1}: an arrow makes a bond between atoms {k[0]} and {k[1]}, but stage {si+2} does not have it")
+            elif e < 0 and d >= -.25: errs.append(f"stage {si+1}: an arrow breaks bond {k[0]}-{k[1]}, but it is still there in stage {si+2}")
+            elif not e and abs(d) >= .75: errs.append(f"bond {k[0]}-{k[1]} {'forms' if d > 0 else 'breaks'} between stage {si+1} and {si+2} with no curved arrow for it")
+        for k, e in exp.items():
+            if e > 0 and k not in B1 and k not in B2 and k[0] in both and k[1] in both:
+                errs.append(f"stage {si+1}: an arrow makes a bond between atoms {k[0]} and {k[1]}, but stage {si+2} does not have it")
+    if len(stages) > 1 and not any(st["arrows"] for st in stages[:-1]): errs.append("no curved arrows were given")
+    return errs[:8]
+
+def _mech_feedback(cand: dict) -> str:
+    """For the scene builder: what is wrong with a mechanism it wrote ('' when it is right, or not a mechanism)."""
+    sd = cand.get("sim") if isinstance(cand, dict) and isinstance(cand.get("sim"), dict) else None
+    md = (sd or {}).get("molecule") if isinstance((sd or {}).get("molecule"), dict) else sd
+    if not isinstance(md, dict) or not (str(md.get("mode") or "").lower() in ("mechanism", "reaction") or md.get("stages")): return ""
+    clean = _sanitize_mechanism(md)
+    if not clean: return "the mechanism could not be read — give 'stages', each with 'mols' (name + valid SMILES with atom-map numbers) and 'arrows'"
+    errs = _mech_check(clean["stages"])
+    lost = sum(len(s.get("arrows") or []) for s in (md.get("stages") or []) if isinstance(s, dict)) - sum(len(s["arrows"]) for s in clean["stages"])
+    if lost > 0: errs.append(f"{lost} arrow(s) used atom numbers that are not in that stage's SMILES, or a wrong format (from 'lp:N' or 'N-M'; to 'N' or 'N-M')")
+    return "; ".join(errs)
+
 def sanitize_molecule(md) -> dict | None:
     """Chemistry: the AI only names molecules; the page works out shapes, lone pairs, angles and dipoles itself."""
     if isinstance(md, str): md = {"mols": [md]}
     if not isinstance(md, dict): return None
     mode = str(md.get("mode") or "").lower()
+    if mode in ("mechanism", "reaction") or (md.get("stages") and not md.get("mols")):
+        return _sanitize_mechanism(md)
     out = {}
     mols = md.get("mols") or md.get("molecules") or ([md["formula"]] if md.get("formula") else [])
     clean = []
@@ -2595,7 +2785,8 @@ def sanitize_molecule(md) -> dict | None:
         if not clean: return None
         out.update(mode="vsepr", mols=clean)
         if md.get("squeeze") is False: out["squeeze"] = False
-    dflt = {"benzene": ["kekule"], "orbital": ["nodes"], "vsepr": ["lp", "angle"]}[out["mode"]]
+    dflt = {"benzene": ["kekule"], "orbital": ["nodes"], "vsepr": ["lp", "angle", "repel"]}[out["mode"]]
+    if out["mode"] == "vsepr" and md.get("spread") is False: out["spread"] = False
     v = [x for x in (md.get("vectors") or md.get("layers") or []) if isinstance(x, str) and x in MOL_LAYERS][:8]
     out["vectors"] = v or dflt
     return out
@@ -2648,6 +2839,162 @@ def sanitize_space(sd: dict) -> dict | None:
     out["parts"] = parts
     return out
 
+
+_ATOM_RE = (r"dalton|thomson|plum pudding|rutherford|gold foil|alpha[- ]particle scattering|α[- ]particle|bohr|atomic models?|models? of (the )?atoms?|"
+            r"structure of (the )?atom|hydrogen spectrum|spectral lines?|line spectrum|emission spectrum|absorption spectrum|balmer|lyman|paschen|"
+            r"energy levels? of hydrogen|why (do|does) (the )?electrons? not fall|stability of (the )?atom")
+_MO_RE = r"molecular orbitals?|\bmot\b|\bm\.?o\.? theory|bond order|paramagnet\w*|diamagnet\w*|\blcao\b|antibonding|homonuclear diatomic|mo diagram"
+_WAVE_RE = (r"standing waves?|stationary waves?|harmonics?|overtones?|nodes and antinodes|vibrating string|sonometer|double[- ]slit|young.?s|"
+            r"interference|fringe width|photoelectric|work function|threshold frequency|stopping potential|wave[- ]particle duality")
+_MO_OK = {"H2", "He2", "Li2", "Be2", "B2", "C2", "N2", "O2", "F2", "Ne2"}
+
+def _sim_strings(model: str, prm: dict, sd: dict, query: str) -> None:
+    """The text settings of the atom / MO / wave models, from what the AI wrote or, failing that, from the question."""
+    pp = (sd.get("params") or {}) if isinstance(sd, dict) else {}
+    said = " ".join(str(x) for x in (pp.get("mode"), sd.get("mode") if isinstance(sd, dict) else "", pp.get("molecule"), query) if x)
+    if model == "atom":
+        prm["mode"] = next((k for k, w in (("collapse", r"collapse|spiral|stabil|radiat|fall into"), ("rutherford", r"rutherford|gold|alpha|α|scatter|nucle"),
+                                          ("thomson", r"thomson|plum|pudding"), ("dalton", r"dalton|indivisible"), ("bohr", r"bohr|level|spectr|orbit|balmer|lyman|paschen|jump"))
+                           if re.search(w, str(pp.get("mode") or (sd.get("mode") if isinstance(sd, dict) else "") or ""), re.I)), None) or \
+                      next((k for k, w in (("collapse", r"collapse|spiral|why (do|does) (the )?electrons? not fall|stability"), ("thomson", r"thomson|plum|pudding"),
+                                          ("rutherford", r"rutherford|gold foil|alpha|α|scatter"), ("dalton", r"dalton"), ("bohr", r"."))
+                            if re.search(w, query, re.I)), "bohr")
+        if re.search(r"\blyman\b", query, re.I): prm["nf"] = 1
+        elif re.search(r"\bpaschen\b", query, re.I): prm["nf"] = 3
+        prm["ni"] = max(prm.get("ni", 3), prm.get("nf", 2) + 1)
+    elif model == "mo":
+        raw = str(pp.get("molecule") or (sd.get("molecule") if isinstance(sd, dict) else "") or "").translate(str.maketrans("₂⁺⁻−", "2+--")).replace(" ", "")
+        m = re.match(r"^(H|He|Li|Be|B|C|N|O|F|Ne)2(\^?\d?[+-])?$", raw)
+        if not m:
+            q = query.translate(str.maketrans("₂⁺⁻−", "2+--"))
+            m = re.search(r"\b(H|He|Li|Be|B|C|N|O|F|Ne)2(\^?\d?[+-])?(?![\w])", q) or \
+                next((re.match(r"(O)2()", "O2") for w in [r"\boxygen\b"] if re.search(w, q, re.I)), None) or \
+                next((re.match(r"(N)2()", "N2") for w in [r"\bnitrogen\b"] if re.search(w, q, re.I)), None)
+        prm["molecule"] = (m.group(1) + "2" + (m.group(2) or "").replace("^", "")) if m and m.group(1) + "2" in _MO_OK else "O2"
+    elif model == "wave":
+        w = str(pp.get("mode") or (sd.get("mode") if isinstance(sd, dict) else "") or "") + " " + query
+        prm["mode"] = next((k for k, rx in (("photoelectric", r"photo.?electric|work function|threshold|stopping potential|einstein"),
+                                            ("interference", r"interference|double[- ]slit|young|fringe|duality"), ("standing", r"."))
+                            if re.search(rx, w, re.I)), "standing")
+        if prm["mode"] == "photoelectric" and re.search(r"(\d+(?:\.\d+)?)\s*(?:x|×)?\s*10\^?14\s*hz", query, re.I) and "lam" not in pp:
+            prm["lam"] = max(100, min(1200, 2.998e8 / (float(re.search(r"(\d+(?:\.\d+)?)\s*(?:x|×)?\s*10\^?14", query).group(1)) * 1e14) * 1e9))
+
+
+# ── CUSTOM ANIMATION: for concepts with no model of their own the AI designs the picture from safe building blocks ──
+CV_TYPES = {"rect", "circle", "ellipse", "line", "wire", "curve", "arrow", "text", "label", "battery", "resistor", "capacitor", "switch", "bulb",
+            "coil", "meter", "magnet", "charge", "electron", "proton", "neutron", "dot", "nucleus", "atom", "lattice", "beaker", "particles",
+            "wave", "photon", "spring", "field", "graph"}
+CV_NUMS = {"x": (-60, 700), "y": (-60, 460), "x2": (-60, 700), "y2": (-60, 460), "w": (1, 640), "h": (1, 400), "r": (1, 200), "rx": (1, 320),
+           "ry": (1, 200), "size": (6, 200), "angle": (-360, 360), "q": (-5, 5), "amp": (0, 150), "wl": (5, 900), "speed": (-400, 400),
+           "opacity": (0, 1), "level": (0, 1), "glow": (0, 1), "at": (-1e6, 1e6), "n": (0, 120), "lines": (2, 24), "spin": (-720, 720),
+           "Z": (1, 40), "N": (0, 50), "temp": (10, 5000), "len": (0, 700)}
+CV_COLORS = {"blue", "red", "green", "orange", "purple", "gray", "grey", "yellow", "black", "pink", "teal", "brown", "cyan", "gold", "silver", "white"}
+_CV_SEC = (r"circuits?|current electricity|ohm.?s law|resistors?|resistance|series and parallel|kirchhoff|wheatstone|potentiometer|capacit\w*|"
+           r"electric (field|potential|flux|dipole)|field lines?|coulomb.?s law|gauss|electrostatic\w*|charging by|conductor|insulator|"
+           r"magnet\w*|magnetic (field|force|flux)|solenoid|electromagnet\w*|induct\w*|faraday|lenz|eddy|transformer|generator|dynamo|motor|"
+           r"alternating current|\bac\b|lorentz|cyclotron|right[- ]hand rule|fleming|biot|ampere|doppler|sound waves?|echo|beats|resonance|"
+           r"radioactiv\w*|alpha decay|beta decay|gamma|half[- ]life|nuclear (fission|fusion|reaction|binding)|fission|fusion|binding energy|"
+           r"isotopes?|semiconductor\w*|diode|transistor|p-?n junction|logic gates?|relativity|time dilation|blackbody|black body|"
+           r"chemical equilibrium|le chatelier|equilibrium constant|electrochemi\w*|galvanic|voltaic|daniell|electrolysis|electrolytic|"
+           r"unit cells?|crystal (structure|lattice)|lattice|\bbcc\b|\bfcc\b|packing efficiency|coordination (compound|number)|crystal field|ligands?|"
+           r"periodic (table|trends?)|ionisation energy|ionization energy|electron affinity|atomic radius|electronegativity|gas laws?|boyle|charles|"
+           r"avogadro|kinetic (theory|molecular)|diffusion|effusion|graham|osmosis|catalys\w*|collision theory|rate of (a )?reaction|"
+           r"ionic bond\w*|covalent bond\w*|metallic bond\w*|hydrogen bond\w*|van der waals|states? of matter|phase change|latent heat|"
+           r"specific heat|conduction|convection|thermal expansion|surface tension|capillar\w*|refraction|total internal reflection|prism|"
+           r"dispersion|polari[sz]ation|diffraction|electromagnetic (waves?|spectrum)|x-?rays?|lasers?|redox|oxidation|acids? and bases?|ph scale|"
+           r"titration|buffers?|salt hydrolysis|solubility|colligative|raoult|distillation|chromatography|polymer\w*|isomer\w*|chirality|enantiomers?")
+
+def _cvpt(v):
+    try: return [_num(v[0], -60, 700, 0), _num(v[1], -60, 460, 0)]
+    except Exception: return None
+
+def _cv_obj(o: dict, i: int, ids: set) -> dict | None:
+    if not isinstance(o, dict): return None
+    t = str(o.get("type") or "").lower()
+    t = {"cell": "battery", "lamp": "bulb", "light bulb": "bulb", "ammeter": "meter", "voltmeter": "meter", "galvanometer": "meter",
+         "inductor": "coil", "solenoid": "coil", "polyline": "curve", "path": "curve", "box": "rect", "gas": "particles", "fieldlines": "field",
+         "field lines": "field", "ion": "charge"}.get(t, t)
+    if t not in CV_TYPES: return None
+    oid = re.sub(r"\W", "", str(o.get("id") or f"o{i}"))[:12] or f"o{i}"
+    if not re.match(r"^[A-Za-z]", oid) or oid in ids: oid = f"o{i}"
+    out = {"id": oid, "type": t}
+    for k, (lo, hi) in CV_NUMS.items():
+        if o.get(k) is not None:
+            v = _num(o.get(k), lo, hi)
+            if v is not None: out[k] = round(v, 3)
+    for k in ("color", "fill"):
+        c = str(o.get(k) or "").strip().lower()
+        if c in CV_COLORS or re.match(r"^#[0-9a-f]{6}$", c): out[k] = c
+    for k, n in (("text", 80), ("label", 50), ("expr", 90), ("xl", 24), ("yl", 24)):
+        if o.get(k) is not None and str(o[k]).strip(): out[k] = str(o[k]).strip()[:n]
+    if str(o.get("anchor") or "") in ("start", "middle", "end"): out["anchor"] = o["anchor"]
+    if str(o.get("kind") or "").lower() in ("sc", "bcc", "fcc"): out["kind"] = str(o["kind"]).lower()
+    for k in ("dash", "on", "closed", "split", "open"):
+        if o.get(k) is not None: out[k] = bool(o[k])
+    if isinstance(o.get("pts"), list):
+        pts = [_cvpt(p_) for p_ in o["pts"][:40] if isinstance(p_, (list, tuple)) and len(p_) >= 2]
+        out["pts"] = [p_ for p_ in pts if p_]
+    if isinstance(o.get("shells"), list): out["shells"] = [int(_num(x, 0, 32, 0)) for x in o["shells"][:7]]
+    for k in ("xr", "yr"):
+        if isinstance(o.get(k), list) and len(o[k]) == 2:
+            a, b = _num(o[k][0], -1e6, 1e6), _num(o[k][1], -1e6, 1e6)
+            if a is not None and b is not None and b > a: out[k] = [a, b]
+    if isinstance(o.get("charges"), list): out["charges"] = [re.sub(r"\W", "", str(x))[:12] for x in o["charges"][:8]]
+    if isinstance(o.get("names"), list): out["names"] = [str(x).strip()[:30] for x in o["names"][:6] if str(x).strip()]
+    mv = o.get("move")
+    if isinstance(mv, dict):
+        m = {}
+        if isinstance(mv.get("along"), list):
+            pts = [_cvpt(p_) for p_ in mv["along"][:30] if isinstance(p_, (list, tuple)) and len(p_) >= 2]
+            if len([p_ for p_ in pts if p_]) >= 2: m["along"] = [p_ for p_ in pts if p_]
+        if mv.get("speed") is not None: m["speed"] = _num(mv["speed"], -400, 400, 60)
+        if mv.get("loop") is False: m["loop"] = False
+        if mv.get("flow"): m["flow"] = True
+        if m: out["move"] = m
+    return out
+
+def _cv_set(lst, ids: set) -> list:
+    out = []
+    for ch in (lst if isinstance(lst, list) else [])[:12]:
+        if not isinstance(ch, dict) or str(ch.get("id")) not in ids: continue
+        c = _cv_obj({**ch, "type": "rect"}, 0, set()) or {}
+        c = {k: v for k, v in c.items() if k not in ("type",) and k in ch}
+        c["id"] = str(ch["id"])
+        if len(c) > 1: out.append(c)
+    return out
+
+def sanitize_canvas(sd: dict) -> dict | None:
+    cv = sd.get("canvas") if isinstance(sd.get("canvas"), dict) else (sd.get("params") if isinstance(sd.get("params"), dict) and sd["params"].get("objects") else sd)
+    objs, ids = [], set()
+    for i, o in enumerate((cv.get("objects") or [])[:60]):
+        c = _cv_obj(o, i, ids)
+        if c: objs.append(c); ids.add(c["id"])
+    for c in objs:                                            # field lines only from real charges / magnets
+        if c["type"] == "field": c["charges"] = [x for x in c.get("charges", []) if x in ids] or [o["id"] for o in objs if o["type"] in ("charge", "magnet")][:6]
+    if len(objs) < 3: return None
+    return {"objects": objs, **({"read": str(cv.get("read"))[:160]} if cv.get("read") else {})}
+
+def _canvas_feedback(cand: dict) -> str:
+    sd = cand.get("sim") if isinstance(cand, dict) and isinstance(cand.get("sim"), dict) else None
+    if not sd or sd.get("model") != "canvas": return ""
+    cv = sanitize_canvas(sd)
+    if not cv: return "the custom animation needs at least 3 valid objects (type from the list, numbers in the 640×400 frame)"
+    ids = {o["id"] for o in cv["objects"]}; errs = []
+    raw = (sd.get("canvas") or sd.get("params") or sd).get("objects") or []
+    bad = [str(o.get("type")) for o in raw if isinstance(o, dict) and str(o.get("type") or "").lower() not in CV_TYPES | {"cell", "lamp", "ammeter", "voltmeter", "inductor", "solenoid", "polyline", "path", "box", "gas", "ion", "galvanometer"}]
+    if bad: errs.append(f"unknown object types {sorted(set(bad))[:5]} — use only the listed types")
+    off = [o["id"] for o in cv["objects"] if not (0 <= o.get("x", 320) <= 640 and 0 <= o.get("y", 200) <= 400)]
+    if off: errs.append(f"objects outside the 640×400 frame: {off[:5]}")
+    for j, st in enumerate(cand.get("steps") or []):
+        if not isinstance(st, dict): continue
+        sh = str(st.get("show") or "")
+        if sh and not re.match(r"^L\d+$", sh) and sh not in ids: errs.append(f"step {j+1} shows '{sh}', which is not an object id")
+        for ch in ((st.get("sim") or {}).get("set") or []) if isinstance(st.get("sim"), dict) else []:
+            if isinstance(ch, dict) and str(ch.get("id")) not in ids: errs.append(f"step {j+1} changes '{ch.get('id')}', which is not an object id")
+    if not any(isinstance(st, dict) and isinstance(st.get("sim"), dict) and st["sim"].get("set") for st in cand.get("steps") or []):
+        errs.append("no step changes anything — use 'set' in steps so the picture moves as it is explained")
+    return "; ".join(errs[:6])
+
 HARD_RE = re.compile(r'\b(jee ?adv\w*|advanced (exam|paper|level)|olympiad|irodov|inpho|ipho|imo|kvpy|putnam|'
                      r'which of the following (statements? )?(is|are|is/are|is\(are\)) (true|correct|incorrect|false)|statements?\s*\(s\)|'
                      r'is\(are\)|more than one (correct|option)|one or more (correct )?options?|hardest|toughest|legendary|tricky)\b', re.I)
@@ -2681,7 +3028,7 @@ _SCENE_IDS = re.compile(r'^[A-Za-z][\w]{0,11}$')
 # The scene manual is long; each question only needs the parts for its topic (saves most of the input tokens).
 _SEC_MARKS = [("sim", "Use kind 'sim'"), ("system", "For anything with SEVERAL bodies"), ("space", "For 3D problems"),
               ("chem", "CHEMISTRY"), ("fluid", "FLUIDS:"), ("thermo", "THERMODYNAMICS:"), ("plots", "Any 'sim' may add"),
-              ("ganim", "ANIMATED GRAPHS"), ("tail", "Write the 'say' text")]
+              ("ganim", "ANIMATED GRAPHS"), ("canvas", "CUSTOM ANIMATION"), ("tail", "Write the 'say' text")]
 _SEC_RE = {
     "system": r"\b(particle|body|object|car|train|bus|ball|stone|bullet|lift|moves?|moving|travels?|slides?|decelerat\w*|retard\w*|"
               r"resist\w*|drag|brakes?|speed|velocity|distance|displacement|halved|comes? to rest|work done|energy|"
@@ -2690,8 +3037,8 @@ _SEC_RE = {
               r"free[- ]body|fbd|components?|orbit\w*|planets?)\b",
     "space": r"\b(precess\w*|gyroscope|spinning top|top|cone|axle|3d|three[- ]dimension\w*|angular momentum|"
              r"rolling without slipping|jee ?adv\w*)\b",
-    "chem": r"\b(lone pairs?|vsepr|bond angles?|molecul\w*|shape of|geometry of|hybridi[sz]\w*|sp[23]d?\d?|dipole|benzene|aromatic\w*|"
-            r"resonance|delocali[sz]\w*|orbitals?|d[- ]?z2|chemi\w*|covalent|ionic|[A-Z][a-z]?\d?[A-Z][a-z]?\d|(meth|eth|prop|but|pent|hex|hept|oct|cyclo\\w*)(ane|ene|yne|anol|anal|anone|anoic acid|ylamine|yl ?benzene|yl ?amine)|methyl\\w*|ethyl\\w*|toluene|xylene|phenol|aniline|anisole|aspirin|benzoic|benzaldehyde|acetophenone|nitrobenzene|chlorobenzene|styrene|naphthalene|anthracene|pyridine|pyrrole|furan|thiophene|glucose|fructose|urea|chloroform|acetone|acetic acid|formic acid|carboxylic|aldehyde|ketone|ester|ether|amine|amide|nitrile|alcohol|functional groups?|structural formula|structure of|organic compound|uncertaint\\w*|heisenberg|electron (cloud|position|density)|position of (an |the )?electron|probability (cloud|density)|wave ?function|wave packet|de broglie|quantum (model|mechanic\\w*|number)|orbital (shape|picture)|bohr')\b",
+    "chem": r"\b(energy profiles?|reaction coordinate|activation energy|transition state|exothermic|endothermic|titration curves?|rate of reaction|reaction kinetics|mechanism\w*|sn ?1|sn ?2|\be1\b|\be2\b|e1cb|nucleophil\w*|electrophil\w*|curved arrows?|curly arrows?|arrow pushing|electron (pushing|flow|movement)|carbocation\w*|carbanion\w*|leaving group|substitution reaction|elimination reaction|addition reaction|esterification|saponification|hydrolysis|halogenation|nitration|sulphonation|sulfonation|friedel|aldol|cannizzaro|grignard|markovnikov|zaitsev|saytzeff|dehydration of|how does .{1,40} react|reaction of|lone pairs?|vsepr|bond angles?|molecul\w*|shape of|geometry of|hybridi[sz]\w*|sp[23]d?\d?|dipole|benzene|aromatic\w*|"
+            r"resonance|delocali[sz]\w*|orbitals?|d[- ]?z2|chemi\w*|covalent|ionic|[A-Z][a-z]?\d?[A-Z][a-z]?\d|(meth|eth|prop|but|pent|hex|hept|oct|cyclo\w*)(ane|ene|yne|anol|anal|anone|anoic acid|ylamine|yl ?benzene|yl ?amine)|methyl\w*|ethyl\w*|toluene|xylene|phenol|aniline|anisole|aspirin|benzoic|benzaldehyde|acetophenone|nitrobenzene|chlorobenzene|styrene|naphthalene|anthracene|pyridine|pyrrole|furan|thiophene|glucose|fructose|urea|chloroform|acetone|acetic acid|formic acid|carboxylic|aldehyde|ketone|ester|ether|amine|amide|nitrile|alcohol|functional groups?|structural formula|structure of|organic compound|uncertaint\w*|heisenberg|electron (cloud|position|density)|position of (an |the )?electron|probability (cloud|density)|wave ?function|wave packet|de broglie|quantum (model|mechanic\w*|number)|orbital (shape|picture)|bohr)\b",
     "fluid": r"\b(bernoulli|venturi|continuity|torricelli|efflux|buoyan\w*|archimedes|floats?|floating|viscosity|viscous|terminal velocity|"
              r"stokes|fluids?|liquid|density)\b",
     "thermo": r"\b(isothermal|adiabatic|isobaric|isochoric|carnot|piston|p-?v|thermodynamic\w*|ideal gas|heat engine|first law|"
@@ -2702,6 +3049,10 @@ _SEC_RE = {
     "ganim": r"\b(graph|plot|curve|function|slope|gradient|rate|derivative|differentiat\w*|integra\w*|maxim\w*|minim\w*|tangent|"
              r"increasing|decreasing|concav\w*|roots?|zeros? of|equation|kinetics|titration|versus|against time|[xvat][-–]t)\b",
 }
+_SEC_RE["chem"] = r"\b(" + _ATOM_RE + "|" + _MO_RE + r")\b|" + _SEC_RE["chem"]
+_SEC_RE["sim"] = r"\b(" + _WAVE_RE + r")\b|" + _SEC_RE["sim"]
+_SEC_RE["canvas"] = r"\b(" + _CV_SEC + r")\b"
+
 def _scene_manual(system: str, topic: str) -> str:
     idx = [(k, system.find(m)) for k, m in _SEC_MARKS]
     if any(i < 0 for _, i in idx) or [i for _, i in idx] != sorted(i for _, i in idx): return system   # manual changed: send it whole
@@ -2715,6 +3066,12 @@ def _scene_manual(system: str, topic: str) -> str:
     if sims: want |= {"sim", "plots"}                                  # the basic sim rules every model relies on
     else: want.add("ganim")                                            # plain maths: the animated graph tools
     if "space" in want: want.add("system")
+    if "canvas" in want and re.search(r"\b(pendulum|projectile|inclined? plane|lens(es)?|mirrors?|standing waves?|double[- ]slit|photoelectric|"
+                                      r"vsepr|benzene|bohr|rutherford|molecular orbitals?|mechanism)\b", topic, re.I):
+        want.discard("canvas")                                         # a topic with its own model keeps it
+    if "chem" in want and re.search(r"\b(energy profiles?|reaction coordinate|potential energy (diagram|curve)|activation energy|exothermic|endothermic|"
+                                    r"titration curves?|rate of reaction|kinetics|graph|plot)\b", topic, re.I):
+        want.add("ganim"); want.discard("system")                     # chemistry drawn as a graph: the animated graph tools, not moving bodies
     order = [k for k, _ in _SEC_MARKS if k != "tail"]
     return head + "".join(parts[k] for k in order if k in want) + parts["tail"]
 
@@ -3120,6 +3477,15 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
               "Steps control it: first let it run ('play') while introducing; to explain a moment use {\"do\":\"slow\",\"until\":event} "
               "and point 'show' at the part (it pauses there, zooms and circles it); turn on the vectors that prove the point; "
               "finish with {\"do\":\"play\"} and show '' to zoom out. A vector of length zero is drawn as '= 0'. "
+              "WAVES & LIGHT: model 'wave', params {mode: standing|interference|photoelectric, …}. standing {n harmonic, L m, v m/s}: a "
+              "string vibrating in its nth harmonic, nodes and antinodes marked, layer 'components' shows the two opposite travelling waves "
+              "that add up; parts string, node, antinode, lambda, components, h1…h4; calc lambda, f. interference {lam nm, d mm (slit gap), "
+              "D m (to the screen)}: Young's double slit — waves spread from both slits, the intensity pattern grows on the screen; layer "
+              "'paths' draws the lines of constructive interference, layer 'photons' builds the same pattern one photon at a time (event "
+              "'built': wave–particle duality); parts source, slits, waves, screen, pattern, bright, dark, beta; calc beta (mm). "
+              "photoelectric {lam nm, phi eV work function, I intensity}: photons hit a metal; electrons come out only if hf > φ, with "
+              "KEmax = hf − φ (event 'eject'), and the KEmax–f graph (slope h, threshold f₀); layer 'classical' lists what classical wave "
+              "theory wrongly predicted; parts light, photon, metal, electron, KE, graph, threshold, classical; calc E, KE, f0.\n"
               "For anything with SEVERAL bodies, strings, pulleys, springs between bodies, rotation/rolling, rods, torques, collisions or "
               "orbits use model 'system' and describe the real set-up (metres, kg, N, y up): "
               '{"model":"system","system":{"bodies":[{"id":"A","shape":"box|circle|rod|point","m":2,"x":0,"y":0.25,"w":0.5,"h":0.5,"r":0.2,"L":1,'
@@ -3171,7 +3537,13 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
               "Layers ('vectors', also per step): lp (lone pairs), angle, dipole (net μ), bonddip, hybrid; benzene: kekule "
               "(the two resonance structures), ring (the inner circle), porb (p orbitals), pi (π clouds above and below), "
               "current (electrons circulating — only in an applied magnetic field, the ring current), length; orbital: nodes. "
-              "Step 'sim' may use {\"until\":\"squeezed\"} to stop when the lone pairs have squeezed the angle. Be chemically exact: "
+              "Step 'sim' may use {\"until\":\"squeezed\"} to stop when the lone pairs have squeezed the angle. ELECTRON-PAIR "
+              "REPULSION is shown by layer 'repel' (on by default): the electron pairs start bunched together and visibly push each other "
+              "apart into the VSEPR shape (event 'spread': {\"until\":\"spread\"}), with double arrows between neighbouring pairs, thickest "
+              "for lone pair–lone pair, then lone pair–bond pair, thinnest bond pair–bond pair; then the lone pairs squeeze the angle. "
+              "Teach in that order: count the electron pairs, watch them repel and spread out, name the shape, then the lone-pair squeeze. "
+              "Parts: m0_rep, m0_rep_ll, m0_rep_lb, m0_rep_bb, m0_lp0, m0_ang, m0_c. Say the limits of VSEPR when asked (it cannot "
+              "give energies, magnetism or why Drago molecules differ; it treats pairs as points). Be chemically exact: "
               "lone-pair repulsion lp–lp > lp–bp > bp–bp; Drago's rule for PH3/H2S (~90–93°, almost pure p); benzene's circle means "
               "the 6 π electrons are delocalised over all six carbons — the double bonds do NOT flip back and forth and nothing "
               "spins; the resonance structures are imaginary limits of one real hybrid with all C–C = 139 pm; the electrons only "
@@ -3194,8 +3566,56 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
               "Δx squeezes while the momentum spread Δp widens (and back), Δx·Δp = ħ/2 shown live; parts wave, dx, pdist, dp, "
               "product; events narrow, wide. Be exact: an electron has no definite path; Δx·Δp ≥ ħ/2 (= h/4π); the cloud is |ψ|²; "
               "the Bohr radius is only the MOST PROBABLE distance for 1s, not an orbit.\n"
-              "Use 'board' or 'graph' kinds for other chemistry (reaction mechanisms, equilibria, kinetics graphs, "
-              "electrochemistry, titration curves, energy-profile diagrams, MO diagrams).\n"
+              "MODELS OF THE ATOM — Dalton, Thomson, Rutherford, Bohr and why each failed: model 'atom', params {mode: dalton|thomson|"
+              "rutherford|collapse|bohr, Z (1 H, 2 He⁺, 3 Li²⁺), ni, nf}. dalton: solid indivisible spheres combining in whole-number "
+              "ratios (C + O → CO, CO₂; event 'combine'); thomson: plum pudding, α particles all pass almost straight (event 'through'); "
+              "rutherford: the gold-foil experiment simulated with the real Coulomb force — most α particles fly straight through empty "
+              "space, a few are turned, about one bounces back (event 'bounce' stops on it); layer 'predict' overlays Thomson's straight-"
+              "through prediction; parts nucleus, atom, star (the bounced α), setup, count, predict; collapse: why Rutherford's atom fails "
+              "— the orbiting electron radiates (waves) and spirals into the nucleus (event 'crash'), predicting a continuous spectrum where "
+              "hydrogen shows sharp lines (parts electron, waves, nucleus, spectrum, time); bohr: orbits rₙ = n²a₀/Z drawn to scale, the "
+              "energy ladder Eₙ = −13.6Z²/n² eV, the electron absorbs a photon and jumps up nf → ni (event 'absorb'), then falls back emitting "
+              "a photon of exactly λ = 1/(R Z²(1/nf² − 1/ni²)) in its real colour, which appears as a line on the spectrum (event 'emit'); "
+              "Balmer nf = 2, Lyman nf = 1, Paschen nf = 3; parts nucleus, electron, photon, ladder, jump, spectrum, line, n1…n4. Calc "
+              "quantities: n, E, dE, lambda, r. Tell the story across steps: what the model said, the evidence, and what it could NOT explain "
+              "(Bohr: only one-electron atoms, no fine structure, Zeeman effect, breaks the uncertainty principle).\n"
+              "MOLECULAR ORBITAL THEORY (MOT, LCAO, bond order, magnetism, why O₂ is paramagnetic, why He₂ does not exist): model 'mo', "
+              "params {molecule: H2|He2|Li2|Be2|B2|C2|N2|O2|F2|Ne2, ions like O2-, O2+, N2+, O2^2-}. The page draws the MO energy diagram "
+              "(the right order: π2p below σ2p up to N₂ because of s–p mixing, σ2p below π2p for O₂, F₂), then moves every electron from the "
+              "two atoms into the MOs one at a time (Aufbau, Pauli, Hund), and shows bond order = ½(Nb − Na) and the unpaired electrons "
+              "(event 'filled'). Layers: shapes (bonding/antibonding lobe pictures with nodes), vbt (the Lewis/valence-bond picture of O₂ "
+              "that wrongly predicts all electrons paired). Parts: sigma1s, sigma1s_star, sigma2s, sigma2s_star, pi2p, sigma2p, pi2p_star, "
+              "sigma2p_star, bo, mag, vbt. Calc: bo, nb, na, unpaired.\n"
+              "REACTION MECHANISMS — how a reaction happens, curved arrows / electron pushing, SN1, SN2, E1, E2, electrophilic or "
+              "nucleophilic addition, electrophilic aromatic substitution (nitration, halogenation, Friedel–Crafts), esterification, "
+              "hydrolysis, aldol, Grignard, acid–base proton transfer…: model 'molecule' with mode 'mechanism'. The page draws every "
+              "species with all its hydrogens, lone pairs and charges, then animates each curved arrow — the electron pair flows "
+              "along it from a lone pair or a bond, the breaking bond fades, the new bond forms — and the atoms glide into the next "
+              'structure: {"model":"molecule","molecule":{"mode":"mechanism","stages":['
+              '{"label":"Backside attack","mols":[{"name":"hydroxide ion","smiles":"[OH-:1]"},{"name":"bromomethane","smiles":"[CH3:2][Br:3]"}],'
+              '"arrows":[{"from":"lp:1","to":"1-2"},{"from":"2-3","to":"3"}]},'
+              '{"label":"Products","mols":[{"name":"methanol","smiles":"[OH:1][CH3:2]"},{"name":"bromide ion","smiles":"[Br-:3]"}]}]}}. '
+              "Rules: 2–5 stages; each stage lists EVERY species present at that point (spectators, counter-ions, water too) so atoms "
+              "and charge balance exactly from stage to stage; the arrows on a stage turn it into exactly the next stage (the last "
+              "stage, the products, has none). SMILES must be correct (right hydrogens, charges like [OH-], [OH2+], [CH3+], [O-], "
+              "[NH3+], [Br-]) with an atom-map number on EVERY heavy atom, the same number for the same atom in every stage; write a "
+              "hydrogen that moves as its own atom with a number, e.g. hydronium [H:6][OH2+:7], and write benzene rings in Kekulé "
+              "form (C1=CC=CC=C1) so π bonds can move. Arrow 'from': \"lp:N\" (a lone pair on atom N) or \"N-M\" (the electrons of "
+              "bond N–M); 'to': \"N\" (the pair goes onto atom N: that bond breaks) or \"N-M\" (a new bond, or an extra π bond, between "
+              "N and M); add \"fish\":true for a one-electron (radical) half-arrow. Arrows always start on electrons — never on a "
+              "positive atom or a proton. Steps: first {\"do\":\"pause\"} on the reactants (name the nucleophile and the electrophile, "
+              "the δ+ atom, the leaving group); then {\"until\":\"arrows\"} while you say what each arrow does (\"the lone pair on oxygen "
+              "attacks the carbon\", \"the C–Br bond breaks and both electrons go to bromine\"); then {\"until\":\"stage\"} as you name "
+              "what has formed (the intermediate, the carbocation, the product); repeat for each stage. Parts for 'show': arrow1, "
+              "arrow2… (on the stage being shown), aN (the atom numbered N), lpN (its lone pairs), mol0, mol1…, label. Be exact: "
+              "rate-determining step, SN2 inversion of configuration (Walden), SN1 racemisation, carbocation stability (3° > 2° > 1°), "
+              "Markovnikov, Zaitsev, why a group is a good leaving group.\n"
+              "Use 'board' or 'graph' kinds for other chemistry (equilibria, kinetics graphs, electrochemistry, titration curves, "
+              "MO diagrams). Energy-profile (reaction-coordinate) diagrams: kind 'graph', x = progress of reaction 0 to 10, this "
+              "expr with the three energy levels put in as numbers — R reactants, T transition state (the peak, exactly at x = 5), "
+              "P products: 'T - (T-R)*(1-exp(-(x-5)^2/2))/(1+exp(3*(x-5))) - (T-P)*(1-exp(-(x-5)^2/2))/(1+exp(-3*(x-5)))' "
+              "(so Ea = T − R and ΔH = P − R exactly; a catalyst = a second curve with a lower T); points 'on' the curve at x = 0.5 "
+              "(reactants), 5 (transition state), 9.5 (products), and lines for Ea (from (2,R) to (2,T)) and ΔH (from (8,R) to (8,P)).\n"
               "FLUIDS: model 'fluid' with params.setup = 'pipe' (continuity + Bernoulli, Venturi: A1, A2 in cm², v1 m/s, rho), "
               "'tank' (Torricelli efflux: H water height, h hole depth below surface, m), 'buoyancy' (floating/sinking block: "
               "side m, rho_b, rho_l) or 'viscous' (Stokes' law, terminal velocity: r mm, rho_b sphere density, rho_l, eta Pa·s). "
@@ -3235,6 +3655,29 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
               "it gets weaker as the block slows'), then the maths. Name the arrows and parts you talk about (velocity, the "
               "retarding force, friction, tension, weight) — the camera slows down, zooms in on them and circles them as "
               "you say them. 5-8 steps for a problem.\n"
+              "CUSTOM ANIMATION — when NO model above fits the concept (circuits, electric and magnetic fields, induction, motors, "
+              "transformers, nuclear decay and fission, semiconductors, equilibrium, electrochemical cells, electrolysis, unit cells, "
+              "periodic trends, gas laws and kinetic theory, bonding, phase changes, optics of prisms, acids and bases…): FIRST think "
+              "through the physics or chemistry and what picture would make it obvious, THEN design it with kind 'sim' and model "
+              "'canvas': {\"model\":\"canvas\",\"canvas\":{\"objects\":[…],\"read\":\"one-line summary\"}}. The frame is 640 wide × 400 "
+              "high, x right, y DOWN; keep everything inside 20..620 × 40..370 and leave room for labels; no two objects on top of each "
+              "other unless meant. Each object: {\"id\":\"short_id\",\"type\":…,\"names\":[\"words the voice will use for it\"],…}. Types: "
+              "rect{x,y,w,h,color,fill,label}, circle{x,y,r}, ellipse{x,y,rx,ry}, line/wire{x,y,x2,y2,dash,move:{flow:true}}, "
+              "curve{pts:[[x,y]…],closed}, arrow{x,y,x2,y2,label} (forces, velocities, current, directions), text{x,y,text,size}, "
+              "label{x,y,text} (a boxed tag), battery/resistor/capacitor/switch{on}/bulb{glow 0–1}/coil{n turns} drawn BETWEEN "
+              "(x,y) and (x2,y2) so a circuit is a closed loop of these plus wires, meter{x,y,text:'A'|'V'|'G'}, magnet{x,y,w,h,angle}, "
+              "charge{x,y,q (+ or − number),r}, field{charges:[ids]} (the page TRACES the real electric/magnetic field lines from those "
+              "charges and magnets), electron/proton/neutron/dot{x,y} or moving {n:copies,move:{along:[[x,y]…],speed}} (e.g. electrons "
+              "drifting round a circuit — speed < 0 reverses), nucleus{x,y,Z,N}, atom{x,y,r,shells:[2,8,1],text:'Na',spin}, "
+              "lattice{x,y,size,kind:sc|bcc|fcc}, beaker{x,y,w,h,level 0–1,fill}, particles{x,y,w,h,n,speed,temp,split,open} (a gas: "
+              "particles really move; raise temp and they speed up; split:true with open later = diffusion), wave{x,y,x2,amp,wl,speed}, "
+              "photon{x,y,x2,y2,wl nm}, spring{x,y,x2,y2}, graph{x,y,w,h,expr in x,xr:[a,b],yr:[a,b],xl,yl,at:x of a moving dot}. Colours: "
+              "blue red green orange purple gray yellow black pink teal brown cyan gold. Every step changes the picture as it is "
+              "explained: \"sim\":{\"set\":[{\"id\":\"S1\",\"on\":true},{\"id\":\"B1\",\"glow\":1},{\"id\":\"e\",\"move\":{\"speed\":80}},"
+              "{\"id\":\"N1\",\"opacity\":0},{\"id\":\"g\",\"at\":5}]} — numbers glide smoothly (positions, opacity, glow, level, temp, "
+              "amp, at…), so make things appear (opacity 0 → 1), move, grow, light up, decay, react. Step 1 shows the set-up; the middle "
+              "steps change ONE thing each while saying why; 'show' names the object id being talked about. Values you show must be "
+              "worked out correctly (put the working on the board).\n"
               "Write the 'say' text as a teacher speaking: one idea per sentence, and name each part as you talk about it "
               "(\"the velocity\", \"gravity, mg\", \"the tension\", \"at the highest point\", \"the ray parallel to the axis\") — "
               "the page points at whatever you name, at the moment you say it.\n"
@@ -3257,6 +3700,7 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
               "on a curve (the page computes y). Steps speak naturally, like a friendly teacher; maths in steps may use $..$. "
               f"Work the answer out carefully and double-check it. Language: {language or 'English'}.")
     system = _scene_manual(system, f"{query} {ctx[-600:]} {solution[:1500]}")
+    custom = "CUSTOM ANIMATION" in system                 # no model of its own: think it through, then design the picture
     user = "QUESTION TO EXPLAIN: " + query + \
            (f"\n\n(Earlier conversation — background only; use its topic only if the question above does not name one):\n{ctx}" if ctx else "") + \
            (f"\n\nA careful worked solution (already checked). Build the visual explanation from it — same set-up, same "
@@ -3301,7 +3745,8 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
     for attempt in range(2):
         try:
             raw, used = llm_patient([{"role": "system", "content": system}, {"role": "user", "content": user}],
-                                    "chat", max_tokens=4200, temperature=0.25 if not attempt else 0.15, json_mode=True)
+                                    "chat", max_tokens=6500 if custom else 4200, temperature=0.25 if not attempt else 0.15, json_mode=True,
+                                    **({"reasoning": "medium"} if custom else {}))
         except Exception as e:
             print(f"[scene] {e}"); break
         cand = _parse_json(raw)
@@ -3310,6 +3755,16 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
             user += "\n\nKeep it compact: 4-6 steps, short sentences, and a short 'explain'. Reply with complete JSON only."
             continue
         d = cand
+        if attempt == 0:                                    # a reaction mechanism must be chemically right: balanced, every arrow real
+            mfb = _mech_feedback(cand)
+            fb = mfb or _canvas_feedback(cand)
+            if fb:
+                print(f"[scene] needs fixing: {fb[:300]}")
+                user += ("\n\nYOUR ANIMATION HAS MISTAKES — fix them and reply with the complete JSON again: " + fb + "." +
+                         (" Check every SMILES (correct hydrogens and charges), use the same atom number for the same atom in "
+                          "every stage, and make each stage's arrows produce exactly the next stage." if mfb else
+                          " Use only object ids you defined, keep everything inside the 640×400 frame, and let every step change the picture."))
+                continue
         if key and attempt == 0:
             said = json.dumps({k_: cand.get(k_) for k_ in ("answer", "explain", "board")}, ensure_ascii=False)
             final = json.dumps({k_: cand.get(k_) for k_ in ("answer",)}, ensure_ascii=False)        # the answer line itself must carry every result
@@ -3343,6 +3798,9 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
     if isinstance(sd, dict) and sd.get("model") in ("molecule", "chem", "chemistry"):
         md = sanitize_molecule(sd.get("molecule") or sd)
         if md: sim = {"model": "molecule", "molecule": md, "vectors": md["vectors"]}
+    elif isinstance(sd, dict) and sd.get("model") == "canvas":
+        cvd = sanitize_canvas(sd)
+        if cvd: sim = {"model": "canvas", "params": cvd, "vectors": []}
     elif isinstance(sd, dict) and sd.get("model") == "space":
         spd = sanitize_space(sd.get("space") or sd)
         if spd: sim = {"model": "space", "space": spd, "vectors": spd["vectors"]}
@@ -3366,6 +3824,7 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
             prm["mode"] = "packet" if re.search(r"packet|uncertain|heisenberg|momentum", md_) else "cloud"
             ob = re.sub(r"[^0-9a-z]", "", str(pp.get("orbital") or sd.get("orbital") or "1s").lower())[:3]
             prm["orbital"] = ob if ob in ("1s", "2s", "2p", "3s", "3p", "3d") else "1s"
+        if sd["model"] in ("atom", "mo", "wave"): _sim_strings(sd["model"], prm, sd, query)
         if sd["model"] == "thermo":
             pr = str((sd.get("params") or {}).get("process") or sd.get("process") or "isothermal").lower()
             prm["process"] = next((k for k in ("isothermal", "adiabatic", "isobaric", "isochoric", "carnot") if k[:5] in pr), "carnot" if "cycle" in pr else "isothermal")
@@ -3393,8 +3852,14 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
         if sim and sim["model"] == "molecule" and isinstance(a, dict):
             act = {k: a[k] for k in ("do",) if a.get(k) in ("play", "slow", "pause", "reset")}
             if a.get("rate") is not None: act["rate"] = _num(a["rate"], .05, 3, 1)
-            if a.get("until") in ("squeezed", "flip"): act["until"] = a["until"]
+            if a.get("until") in ("squeezed", "flip", "arrows", "stage", "end", "spread"): act["until"] = a["until"]
             if isinstance(a.get("vectors"), list): act["vectors"] = [v for v in a["vectors"] if v in MOL_LAYERS][:8]
+            if act: o["sim"] = act
+        elif sim and sim["model"] == "canvas" and isinstance(a, dict):
+            act = {k: a[k] for k in ("do",) if a.get(k) in ("play", "pause")}
+            if a.get("until") == "settled": act["until"] = "settled"
+            cs = _cv_set(a.get("set"), {o["id"] for o in sim["params"]["objects"]})
+            if cs: act["set"] = cs
             if act: o["sim"] = act
         elif sim and sim["model"] == "space" and isinstance(a, dict):
             act = {k: a[k] for k in ("do",) if a.get(k) in ("play", "slow", "pause", "reset")}
@@ -3454,6 +3919,21 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
         return o
     steps = [step_of(st) for st in (d.get("steps") or []) if isinstance(st, dict) and str(st.get("say", "")).strip()][:10]
     if (len(board) < 2 and not sim) or len(steps) < 2: return None
+    if sim and sim.get("model") == "molecule" and (sim.get("molecule") or {}).get("mode") == "mechanism":
+        # the voice and the arrows go together: reactants first, then each stage's arrows, then what they make
+        n_tr = len(sim["molecule"]["stages"]) - 1
+        if n_tr > 0 and not any((st.get("sim") or {}).get("until") in ("arrows", "stage", "end") for st in steps):
+            evs = ["arrows", "stage"] * n_tr if len(steps) - 1 >= 2 * n_tr else ["stage"] * n_tr
+            steps[0]["sim"] = {**{k_: v_ for k_, v_ in (steps[0].get("sim") or {}).items() if k_ != "until"}, "do": "pause"}
+            free = steps[1:]
+            for j, ev in enumerate(evs[:len(free)]):
+                free[j]["sim"] = {**{k_: v_ for k_, v_ in (free[j].get("sim") or {}).items() if k_ not in ("do", "until")}, "until": ev}
+            if len(free) < len(evs) and free: free[-1]["sim"]["until"] = "end"
+        last = None
+        for st in steps:                                    # 'arrows' twice with nothing formed between: the second one moves on
+            u = (st.get("sim") or {}).get("until")
+            if u == "arrows" and last == "arrows": st["sim"]["until"] = u = "stage"
+            if u: last = u
     if sim and sim.get("model") == "system" and (sim.get("system") or {}).get("marks") and steps:
         bid = next((b["id"] for b in sim["system"]["bodies"] if not b.get("fixed")), "B")
         s0 = steps[0]; a0 = s0.get("sim") or {}
@@ -3519,13 +3999,15 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
     if not sim and kind in ("sim", "board"):            # the question is about a moving system: show it anyway
         auto = next((m for m, rx in (("pendulum", r'pendulum|\bbob\b'), ("spring", r'\bspring|simple harmonic|\bshm\b'),
                                       ("projectile", r'projectile|thrown|launched|trajectory'), ("incline", r'inclined? plane|\bincline|block on (a|an|the) (slope|ramp)'),
-                                      ("circular", r'circular motion|centripetal'), ("lens", r'\blens(es)?\b'), ("mirror", r'\bmirrors?\b'))
+                                      ("circular", r'circular motion|centripetal'), ("lens", r'\blens(es)?\b'), ("mirror", r'\bmirrors?\b'),
+                                      ("atom", _ATOM_RE), ("mo", _MO_RE), ("wave", _WAVE_RE))
                      if re.search(rx, query, re.I)), None)         # only THIS question, never an earlier topic
         if auto:
             spec = SIM_SPEC[auto]
             sim = {"model": auto, "params": {k: v[2] for k, v in spec[0].items()}, "vectors": spec[3][:1]}
             if auto in ("lens", "mirror"):
                 sim["params"]["type"] = "concave" if re.search(r'concave', query, re.I) else "convex"
+            if auto in ("atom", "mo", "wave"): _sim_strings(auto, sim["params"], {}, query); sim["vectors"] = []
             out["kind"] = "sim"
     if sim:
         pl = (sd or {}).get("plots") if isinstance(sd, dict) else None
