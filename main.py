@@ -24,7 +24,8 @@ OPTIONAL free keys (Render → Environment). Each may have extras: NAME_1 … NA
 Render start command:  uvicorn main:app --host 0.0.0.0 --port $PORT
 """
 
-from fastapi import FastAPI, Response, HTTPException
+from fastapi import FastAPI, Response, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from collections import OrderedDict
 import asyncio
 from fastapi.middleware.cors import CORSMiddleware
@@ -493,6 +494,7 @@ def _warm_up():
 async def lifespan(app: FastAPI):
     threading.Thread(target=_warm_up, daemon=True).start()
     threading.Thread(target=_janitor, daemon=True).start()
+    asyncio.get_running_loop().create_task(_tts_warm())          # voice list + one tiny phrase, so the first real voice is quick
     yield
 
 app = FastAPI(lifespan=lifespan)
@@ -2104,11 +2106,13 @@ except Exception:
 
 #              male voice                         female voice
 TTS_VOICES = {
-    "en-GB": ("en-GB-RyanNeural",                 "en-GB-SoniaNeural"),
+    # One voice for every English setting, on every device: Microsoft's most human, expressive neural voices
+    "en-GB": ("en-US-AndrewMultilingualNeural",   "en-US-AvaMultilingualNeural"),
     "en-US": ("en-US-AndrewMultilingualNeural",   "en-US-AvaMultilingualNeural"),
-    "en-IN": ("en-IN-PrabhatNeural",              "en-IN-NeerjaExpressiveNeural"),
-    "en-AU": ("en-AU-WilliamNeural",              "en-AU-NatashaNeural"),
-    "en-IE": ("en-IE-ConnorNeural",               "en-IE-EmilyNeural"),
+    "en-IN": ("en-US-AndrewMultilingualNeural",   "en-US-AvaMultilingualNeural"),
+    "en-AU": ("en-US-AndrewMultilingualNeural",   "en-US-AvaMultilingualNeural"),
+    "en-IE": ("en-US-AndrewMultilingualNeural",   "en-US-AvaMultilingualNeural"),
+    "en":    ("en-US-AndrewMultilingualNeural",   "en-US-AvaMultilingualNeural"),
     "ta":    ("ta-IN-ValluvarNeural",             "ta-IN-PallaviNeural"),
     "hi":    ("hi-IN-MadhurNeural",               "hi-IN-SwaraNeural"),
     "te":    ("te-IN-MohanNeural",                "te-IN-ShrutiNeural"),
@@ -2133,6 +2137,8 @@ TTS_VOICES = {
 }
 _tts_voices: list | None = None
 _tts_cache: "OrderedDict[tuple, bytes]" = OrderedDict()
+_tts_jobs: dict = {}          # pieces being made right now: one making, any number of listeners
+_tts_bad: set = set()         # preferred voices that failed (then the catalogue picks another)
 
 async def _voice_catalog() -> list:
     global _tts_voices
@@ -2145,15 +2151,19 @@ async def _voice_catalog() -> list:
     return _tts_voices
 
 async def pick_voice(lang: str, gender: str) -> str:
+    """The preferred voice straight away (never waits for the catalogue); another one only if it ever failed."""
     lang = lang or "en-GB"
     pair = TTS_VOICES.get(lang) or TTS_VOICES.get(lang.split("-")[0]) or TTS_VOICES["en-GB"]
     want = pair[1] if gender == "female" else pair[0]
-    cat = await _voice_catalog()
-    if not cat or any(v.get("ShortName") == want for v in cat): return want
-    # the preferred voice was retired → best other voice for this language + gender
+    if want not in _tts_bad and (not _tts_voices or any(v.get("ShortName") == want for v in _tts_voices)): return want
+    cat = _tts_voices or await _voice_catalog()                     # retired (already known from the list) or failed: pick another
+    if lang.lower().startswith("en"):
+        alt = [v["ShortName"] for v in cat if re.search(r"MultilingualNeural$", v.get("ShortName", "")) and v.get("Locale", "").startswith("en-")
+               and v.get("Gender", "").lower() == gender and v["ShortName"] not in _tts_bad]
+        if alt: return sorted(alt, key=lambda n: 0 if re.search(r"Andrew|Ava|Brian|Emma", n) else 1)[0]
     loc = [v for v in cat if v.get("Locale", "").lower() == lang.lower()] or \
           [v for v in cat if v.get("Locale", "").split("-")[0].lower() == lang.split("-")[0].lower()]
-    g = [v for v in loc if v.get("Gender", "").lower() == gender] or loc
+    g = [v for v in loc if v.get("Gender", "").lower() == gender and v.get("ShortName") not in _tts_bad] or loc
     g.sort(key=lambda v: 0 if re.search(r'Multilingual|Expressive', v["ShortName"]) else 1)
     return g[0]["ShortName"] if g else want
 
@@ -2172,33 +2182,108 @@ class TTSRequest(BaseModel):
     rate: float = 1.0
     pitch: float = 1.0
 
+class _TTSJob:
+    """One piece of speech being made. Listeners read the bytes as they arrive, so playback starts in about half a second."""
+    def __init__(self):
+        self.buf = bytearray(); self.done = False; self.err = None; self.cond = asyncio.Condition()
+    async def put(self, b: bytes):
+        async with self.cond: self.buf.extend(b); self.cond.notify_all()
+    async def finish(self, err=None):
+        async with self.cond: self.done = True; self.err = err; self.cond.notify_all()
+    async def stream(self):
+        pos = 0
+        while True:
+            async with self.cond:
+                while pos >= len(self.buf) and not self.done: await self.cond.wait()
+                chunk = bytes(self.buf[pos:]); fin = self.done
+            if chunk: pos += len(chunk); yield chunk
+            elif fin: return
+    async def whole(self) -> bytes:
+        async with self.cond:
+            while not self.done: await self.cond.wait()
+        if self.err or len(self.buf) < 400: raise RuntimeError(self.err or "empty audio")
+        return bytes(self.buf)
+
+def _tts_key(text, lang, gender, rate, pitch):
+    return (speech_text(text)[:1800], lang or "en-GB", "female" if gender == "female" else "male",
+            f"{round((max(0.5, min(2.0, float(rate or 1))) - 1) * 100):+d}%",
+            f"{round((max(0.5, min(2.0, float(pitch or 1))) - 1) * 60):+d}Hz")      # wide enough for feeling, still natural
+
+async def _tts_job(key) -> "_TTSJob | bytes":
+    """The finished audio from the cache, or the job making it (started once, however many ask)."""
+    if key in _tts_cache: _tts_cache.move_to_end(key); return _tts_cache[key]
+    if key in _tts_jobs: return _tts_jobs[key]
+    job = _tts_jobs[key] = _TTSJob()
+    text, lang, gender, rate, pitch = key
+    async def make():
+        err = None
+        for attempt in range(2):
+            voice = await pick_voice(lang, gender); got = 0
+            try:
+                async def run():
+                    nonlocal got
+                    async for c in edge_tts.Communicate(text, voice, rate=rate, pitch=pitch).stream():
+                        if c.get("type") == "audio" and c.get("data"): got += len(c["data"]); await job.put(c["data"])
+                await asyncio.wait_for(run(), 30)
+                if got >= 400: err = None; break
+                err = "empty audio"
+            except Exception as e:
+                err = f"{type(e).__name__}: {e}"; print(f"[tts] {voice}: {err}")
+            if got: break                                   # some audio already went out: never switch voice half-way
+            _tts_bad.add(voice)                             # that voice failed before any sound → the catalogue picks another
+        if not err:
+            _tts_cache[key] = bytes(job.buf)
+            while len(_tts_cache) > 160: _tts_cache.popitem(last=False)
+        await job.finish(err); _tts_jobs.pop(key, None)
+    asyncio.get_running_loop().create_task(make())
+    return job
+
+def _ranged(audio: bytes, rng: str | None, voice_hdr: dict) -> Response:
+    """Whole file, or the byte range Safari / iPhone ask for (they need 206 answers to play audio)."""
+    h = {"Accept-Ranges": "bytes", "Cache-Control": "public, max-age=86400", **voice_hdr}
+    m = re.match(r'bytes=(\d*)-(\d*)', rng or "")
+    if not m: return Response(audio, media_type="audio/mpeg", headers=h)
+    n = len(audio); a = int(m.group(1)) if m.group(1) else max(0, n - int(m.group(2) or 0))
+    b = min(n - 1, int(m.group(2))) if m.group(1) and m.group(2) else n - 1
+    if a >= n: return Response(status_code=416, headers={"Content-Range": f"bytes */{n}"})
+    return Response(audio[a:b + 1], status_code=206, media_type="audio/mpeg", headers={**h, "Content-Range": f"bytes {a}-{b}/{n}"})
+
+@app.get("/tts")
+async def tts_stream(request: Request, text: str = "", lang: str = "en-GB", gender: str = "male", rate: float = 1.0, pitch: float = 1.0):
+    """The voice as a stream: the page sets this URL straight on its audio player, which starts speaking while the rest is still being made."""
+    key = _tts_key(text, lang, gender, rate, pitch)
+    if not key[0] or edge_tts is None: return Response(status_code=503)
+    got = await _tts_job(key); rng = request.headers.get("range"); vh = {"X-Voice": await pick_voice(key[1], key[2])}
+    if isinstance(got, (bytes, bytearray)): return _ranged(bytes(got), rng, vh)
+    if rng and not re.match(r'bytes=0-$', rng):                           # a real byte range (Safari): wait for the whole piece
+        try: return _ranged(await got.whole(), rng, vh)
+        except Exception: return Response(status_code=503)
+    async def body():
+        async for c in got.stream(): yield c
+    async with got.cond:                                                   # nothing at all yet and already failed → say so
+        failed = got.done and (got.err or len(got.buf) < 400)
+    if failed: return Response(status_code=503)
+    return StreamingResponse(body(), media_type="audio/mpeg", headers={"Cache-Control": "public, max-age=86400", "Accept-Ranges": "none", **vh})
+
 @app.post("/tts")
 async def tts(req: TTSRequest):
-    text = speech_text(req.text)[:1800]
-    if not text or edge_tts is None:
-        return Response(status_code=503)
-    voice = await pick_voice(req.lang, "female" if req.gender == "female" else "male")
-    rate = f"{round((max(0.5, min(2.0, req.rate)) - 1) * 100):+d}%"
-    pitch = f"{round((max(0.5, min(2.0, req.pitch)) - 1) * 60):+d}Hz"     # wide enough for feeling, still natural
-    key = (text, voice, rate, pitch)
-    audio = _tts_cache.get(key)
-    if audio is None:
-        try:
-            async def synth() -> bytes:
-                buf = bytearray()
-                async for chunk in edge_tts.Communicate(text, voice, rate=rate, pitch=pitch).stream():
-                    if chunk.get("type") == "audio": buf.extend(chunk["data"])
-                return bytes(buf)
-            audio = await asyncio.wait_for(synth(), 30)
-            if len(audio) < 400: raise RuntimeError("empty audio")
-        except Exception as e:
-            print(f"[tts] {voice}: {type(e).__name__}: {e}")
-            return Response(status_code=503)
-        _tts_cache[key] = audio
-        while len(_tts_cache) > 120: _tts_cache.popitem(last=False)
-    else:
-        _tts_cache.move_to_end(key)
-    return Response(audio, media_type="audio/mpeg", headers={"X-Voice": voice, "Cache-Control": "public, max-age=86400"})
+    """The whole piece at once (used to fetch the next pieces ahead, and by older pages)."""
+    key = _tts_key(req.text, req.lang, req.gender, req.rate, req.pitch)
+    if not key[0] or edge_tts is None: return Response(status_code=503)
+    got = await _tts_job(key)
+    try: audio = bytes(got) if isinstance(got, (bytes, bytearray)) else await got.whole()
+    except Exception: return Response(status_code=503)
+    return Response(audio, media_type="audio/mpeg", headers={"Cache-Control": "public, max-age=86400", "X-Voice": await pick_voice(key[1], key[2])})
+
+async def _tts_warm():
+    if edge_tts is None: return
+    await asyncio.sleep(2)
+    try:
+        await _voice_catalog()
+        job = await _tts_job(_tts_key("Ready.", "en-GB", "male", 1, 1))
+        if not isinstance(job, (bytes, bytearray)): await asyncio.wait_for(job.whole(), 20)
+        print("[tts] voice warmed up ✓")
+    except Exception as e: print(f"[tts] warm-up: {e}")
 
 # ─────────────────────────────────────────────────────────────────────
 #  VISUAL MATHS — one call returns a small "scene": working lines, steps to say,
@@ -2232,6 +2317,7 @@ def scene_wanted(q: str) -> bool:
                            r'angular momentum|rolling without slipping|'
                            r'lone pairs?|vsepr|bond angles?|molecular (shape|geometry)|shape of|geometry of|hybridi[sz]\w*|sp[23]d?\d?|'
                            r'dipole moments?|benzene|aromatic\w*|resonance|delocali[sz]\w*|orbitals?|d[- ]?z2|dz²|'
+                           r'(meth|eth|prop|but|pent|hex|hept|oct|cyclo\\w*)(ane|ene|yne|anol|anal|anone|anoic acid|ylamine|yl ?benzene|yl ?amine)|methyl\\w*|ethyl\\w*|toluene|xylene|phenol|aniline|anisole|aspirin|benzoic|benzaldehyde|acetophenone|nitrobenzene|chlorobenzene|styrene|naphthalene|anthracene|pyridine|pyrrole|furan|thiophene|glucose|fructose|urea|chloroform|acetone|acetic acid|formic acid|carboxylic|aldehyde|ketone|ester|ether|amine|amide|nitrile|alcohol|functional groups?|structural formula|structure of|organic compound|uncertaint\\w*|heisenberg|electron (cloud|position|density)|position of (an |the )?electron|probability (cloud|density)|wave ?function|wave packet|de broglie|quantum (model|mechanic\\w*|number)|orbital (shape|picture)|bohr|'
                            r'bernoulli|venturi|continuity equation|torricelli|efflux|buoyan\w*|archimedes|floats?|floating|'
                            r'viscosity|viscous|terminal velocity|stokes|isothermal|adiabatic|isobaric|isochoric|carnot|'
                            r'piston|p-?v (diagram|graph)|first law of thermodynamics|ideal gas)\b', q, re.I)
@@ -2247,7 +2333,7 @@ def scene_wanted(q: str) -> bool:
     if (PHYS_RE.search(q) or moving) and (numbers or asks) and not definition and (moving or model_word or PHYS_RE.search(q)):
         return True
     if (PHYS_RE.search(q) or model_word) and ((model_word and (TEACH_RE.search(q) or SOLVE_RE.search(q) or VIS_ASK_RE.search(q) or
-                               re.search(r'\b(find|calculate|how|why|what|which|compare|show|zero|maximum|minimum|draw|true|correct|statements?|determine|evaluate|compute)\b', q, re.I)))
+                               re.search(r'\b(find|calculate|how|why|what|which|compare|show|zero|maximum|minimum|draw|true|correct|statements?|determine|evaluate|compute|generate|create|make|build|structure|explain|visuali[sz]e|model)\b', q, re.I)))
                               or VIS_ASK_RE.search(q)):
         return True
     if not VIS_MATH_RE.search(q): return False
@@ -2255,6 +2341,9 @@ def scene_wanted(q: str) -> bool:
                 re.search(r"\b(integrat\w*|differentiat\w*|derivative|graph|plot|sketch|area|maxim\w*|minim\w*|limit|find|height|length|distance)\b", q, re.I))
 
 SIM_SPEC = {   # model: (parameters with safe ranges, ids you can point at, events, vectors)
+    "quantum":    ({"smin": (0.2, 1, 0.35), "smax": (1, 3, 1.6)},
+                   ["cloud", "nucleus", "latest", "plot", "rmp", "bohr", "node", "count", "wave", "dx", "pdist", "dp", "product"],
+                   ["built", "narrow", "wide"], ["bohr", "plot", "latest", "nodes"]),
     "pendulum":   ({"L": (0.1, 20, 1), "theta0": (2, 80, 20), "g": (1, 30, 9.8), "m": (0.01, 100, 1)},
                    ["bob", "string", "pivot", "path", "mean", "extreme", "angle", "field", "v", "mg", "T", "a", "mgsin", "mgcos", "qE", "geff"],
                    ["extreme", "mean"], ["v", "mg", "T", "a", "mgsin", "mgcos", "qE", "geff"]),
@@ -2395,7 +2484,78 @@ def _support(sy: dict, query: str) -> None:
 SPACE_SHAPES = {"disc", "disk", "ring", "hoop", "sphere", "shell", "cylinder", "cone", "rod", "point"}
 SPACE_VEC = re.compile(r'^(w|W|Wt|L|Lz|Lcm|Lco|vcm|tau|v)$')
 
-MOL_LAYERS = {"lp", "angle", "dipole", "bonddip", "hybrid", "labels", "kekule", "ring", "porb", "pi", "current", "length", "nodes", "axes"}
+MOL_LAYERS = {"lp", "angle", "dipole", "bonddip", "hybrid", "labels", "kekule", "ring", "porb", "pi", "current", "length", "nodes", "axes", "hydrogens"}
+
+# Organic compounds: a name becomes a SMILES string (common ones here, any other from PubChem — free, no key), and the page
+# builds the whole molecule from it: skeleton, every hydrogen, aromatic rings, functional groups.
+ORGANIC = {
+    "methane": "C", "ethane": "CC", "propane": "CCC", "butane": "CCCC", "isobutane": "CC(C)C", "pentane": "CCCCC", "hexane": "CCCCCC",
+    "ethene": "C=C", "ethylene": "C=C", "propene": "CC=C", "propylene": "CC=C", "but-1-ene": "CCC=C", "but-2-ene": "CC=CC", "ethyne": "C#C",
+    "acetylene": "C#C", "propyne": "CC#C", "buta-1,3-diene": "C=CC=C", "1,3-butadiene": "C=CC=C", "cyclopropane": "C1CC1", "cyclobutane": "C1CCC1",
+    "cyclopentane": "C1CCCC1", "cyclohexane": "C1CCCCC1", "cyclohexene": "C1CCC=CC1",
+    "benzene": "c1ccccc1", "toluene": "Cc1ccccc1", "methylbenzene": "Cc1ccccc1", "methyl benzene": "Cc1ccccc1", "ethylbenzene": "CCc1ccccc1",
+    "o-xylene": "Cc1ccccc1C", "m-xylene": "Cc1cccc(C)c1", "p-xylene": "Cc1ccc(C)cc1", "styrene": "C=Cc1ccccc1", "phenol": "Oc1ccccc1",
+    "aniline": "Nc1ccccc1", "nitrobenzene": "[O-][N+](=O)c1ccccc1", "chlorobenzene": "Clc1ccccc1", "bromobenzene": "Brc1ccccc1",
+    "benzaldehyde": "O=Cc1ccccc1", "benzoic acid": "OC(=O)c1ccccc1", "acetophenone": "CC(=O)c1ccccc1", "anisole": "COc1ccccc1",
+    "methoxybenzene": "COc1ccccc1", "benzyl alcohol": "OCc1ccccc1", "benzonitrile": "N#Cc1ccccc1", "cumene": "CC(C)c1ccccc1",
+    "naphthalene": "c1ccc2ccccc2c1", "anthracene": "c1ccc2cc3ccccc3cc2c1", "pyridine": "c1ccncc1", "pyrrole": "c1cc[nH]c1",
+    "furan": "c1ccoc1", "thiophene": "c1ccsc1", "salicylic acid": "OC(=O)c1ccccc1O", "aspirin": "CC(=O)Oc1ccccc1C(=O)O",
+    "picric acid": "Oc1c(cc(cc1[N+](=O)[O-])[N+](=O)[O-])[N+](=O)[O-]", "tnt": "Cc1c(cc(cc1[N+](=O)[O-])[N+](=O)[O-])[N+](=O)[O-]",
+    "methanol": "CO", "ethanol": "CCO", "propan-1-ol": "CCCO", "propan-2-ol": "CC(C)O", "isopropanol": "CC(C)O", "butanol": "CCCCO",
+    "tert-butanol": "CC(C)(C)O", "ethylene glycol": "OCCO", "glycerol": "OCC(O)CO", "methanal": "C=O", "formaldehyde": "C=O",
+    "ethanal": "CC=O", "acetaldehyde": "CC=O", "propanal": "CCC=O", "propanone": "CC(C)=O", "acetone": "CC(C)=O", "butanone": "CCC(C)=O",
+    "methanoic acid": "OC=O", "formic acid": "OC=O", "ethanoic acid": "CC(=O)O", "acetic acid": "CC(=O)O", "propanoic acid": "CCC(=O)O",
+    "oxalic acid": "OC(=O)C(=O)O", "ethyl acetate": "CCOC(C)=O", "ethyl ethanoate": "CCOC(C)=O", "methyl acetate": "COC(C)=O",
+    "diethyl ether": "CCOCC", "dimethyl ether": "COC", "methylamine": "CN", "ethylamine": "CCN", "dimethylamine": "CNC",
+    "trimethylamine": "CN(C)C", "urea": "NC(N)=O", "acetamide": "CC(N)=O", "acetonitrile": "CC#N", "chloroform": "ClC(Cl)Cl",
+    "carbon tetrachloride": "ClC(Cl)(Cl)Cl", "chloromethane": "CCl", "dichloromethane": "ClCCl", "bromoethane": "CCBr", "ethyl bromide": "CCBr",
+    "vinyl chloride": "C=CCl", "glucose": "OC[C@H]1OC(O)[C@H](O)[C@@H](O)[C@@H]1O", "fructose": "OCC1(O)OC[C@@H](O)[C@@H](O)[C@@H]1O",
+    "glycine": "NCC(=O)O", "alanine": "CC(N)C(=O)O", "lactic acid": "CC(O)C(=O)O", "citric acid": "OC(=O)CC(O)(CC(=O)O)C(=O)O",
+    "acrylonitrile": "C=CC#N", "phenylamine": "Nc1ccccc1", "hydroxybenzene": "Oc1ccccc1", "benzene carbaldehyde": "O=Cc1ccccc1",
+}
+ORGANIC.update({        # formulas written the usual way
+    "c7h8": "Cc1ccccc1", "c6h5ch3": "Cc1ccccc1", "c6h5oh": "Oc1ccccc1", "c6h6o": "Oc1ccccc1", "c6h5nh2": "Nc1ccccc1", "c6h5no2": "[O-][N+](=O)c1ccccc1",
+    "c6h5cl": "Clc1ccccc1", "c6h5cho": "O=Cc1ccccc1", "c6h5cooh": "OC(=O)c1ccccc1", "c10h8": "c1ccc2ccccc2c1", "c6h12": "C1CCCCC1",
+    "ch3oh": "CO", "c2h5oh": "CCO", "ch3ch2oh": "CCO", "c2h6o": "CCO", "ch3cooh": "CC(=O)O", "c2h4o2": "CC(=O)O", "hcooh": "OC=O", "hcho": "C=O",
+    "ch3cho": "CC=O", "ch3coch3": "CC(C)=O", "c3h6o": "CC(C)=O", "c2h6": "CC", "c3h8": "CCC", "c4h10": "CCCC", "c2h4": "C=C", "c2h2": "C#C",
+    "c3h6": "CC=C", "ch3cl": "CCl", "chcl3": "ClC(Cl)Cl", "ccl4": "ClC(Cl)(Cl)Cl", "c2h5br": "CCBr", "ch3nh2": "CN", "c6h12o6": "OC[C@H]1OC(O)[C@H](O)[C@@H](O)[C@@H]1O",
+    "ch3cn": "CC#N", "ch3coocH3".lower(): "COC(C)=O", "ch3cooc2h5": "CCOC(C)=O", "c2h5oc2h5": "CCOCC", "ch3och3": "COC"})
+_SMI_OK = re.compile(r"^[A-Za-z0-9@+\-\[\]\(\)=#$/\\%.:]{1,160}$")
+def _smiles_ok(sm: str) -> bool:
+    if not sm or not _SMI_OK.match(sm) or sm.count("(") != sm.count(")") or sm.count("[") != sm.count("]"): return False
+    digits = re.sub(r"\[[^\]]*\]", "", sm)
+    return all(digits.count(d) % 2 == 0 for d in "123456789") and bool(re.search(r"[BCNOPSFIcnops]", sm))
+_SMI_CACHE: "OrderedDict[str, str | None]" = OrderedDict()
+def smiles_for(name: str, hint: str = "") -> str | None:
+    """A compound's SMILES: known names first, then PubChem (cached); the AI's own SMILES only as a last resort."""
+    key = re.sub(r"\s+", " ", str(name or "").strip().lower())[:60]
+    key = re.sub(r"^(a |an |the )", "", key)
+    if key in ORGANIC: return ORGANIC[key]
+    if key.replace(" ", "") in ORGANIC: return ORGANIC[key.replace(" ", "")]
+    if key in _SMI_CACHE: return _SMI_CACHE[key] or (hint if _smiles_ok(hint) else None)
+    sm = None
+    if key and re.match(r"^[a-z0-9 ,'\-()\[\]]{2,60}$", key):
+        for prop in ("IsomericSMILES", "SMILES"):
+            try:
+                r = HTTP.get("https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/" + quote(key) + f"/property/{prop}/TXT", timeout=4)
+                if r.status_code == 200:
+                    cand = r.text.strip().splitlines()[0].strip() if r.text.strip() else ""
+                    if _smiles_ok(cand): sm = cand; break
+                elif r.status_code == 404: break
+            except Exception as e:
+                print(f"[pubchem] {e}"); break
+    _SMI_CACHE[key] = sm
+    while len(_SMI_CACHE) > 400: _SMI_CACHE.popitem(last=False)
+    return sm or (hint if _smiles_ok(hint) else None)
+
+_VSEPR_FORM = re.compile(r"^(?:[A-Z][a-z]?\d{0,2}){1,4}(?:\^?\d?[+\-−])?$")
+def _is_organic(item: str) -> bool:
+    """A name (not a formula), or a formula with a carbon chain, is drawn as a whole molecule; small inorganic formulas keep VSEPR."""
+    t = str(item or "").strip()
+    if not t: return False
+    if re.search(r"[a-z]{3,}", t) and not _VSEPR_FORM.match(t): return True               # 'methylbenzene', 'acetic acid'
+    m = re.findall(r"C(\d*)(?![a-z])", t)
+    return bool(m) and sum(int(x or 1) for x in m) >= 2
 MOL_ORBS = {"s", "px", "py", "pz", "dxy", "dyz", "dxz", "dx2-y2", "dz2", "sp", "sp2", "sp3", "sp3d", "sp3d2"}
 def sanitize_molecule(md) -> dict | None:
     """Chemistry: the AI only names molecules; the page works out shapes, lone pairs, angles and dipoles itself."""
@@ -2409,6 +2569,23 @@ def sanitize_molecule(md) -> dict | None:
         f = m.get("formula") if isinstance(m, dict) else m
         f = re.sub(r"[^A-Za-z0-9+\-^ ()⁺⁻₀-₉⁰¹²³⁴⁵⁶⁷⁸⁹]", "", str(f or ""))[:16].strip()
         if f and re.match(r"^[A-Z]", f): clean.append(f)
+    # organic compounds — by name, or SMILES — become whole molecules
+    items = []
+    for m in (mols if isinstance(mols, list) else [mols])[:3]:
+        if isinstance(m, dict): items.append((str(m.get("name") or m.get("formula") or "").strip(), str(m.get("smiles") or "").strip()))
+        elif isinstance(m, str): items.append((m.strip(), ""))
+    org = [(n, sm) for n, sm in items if sm or _is_organic(n)]
+    only_benzene = len(items) == 1 and re.sub(r"\s", "", items[0][0]).lower() in ("benzene", "c6h6") and mode != "organic"
+    if (mode == "organic" or org) and not only_benzene and not (mode == "benzene" and len(items) <= 1):
+        built = []
+        for n, sm in (items if mode == "organic" else org)[:3]:
+            smi = smiles_for(n, sm) if n else (sm if _smiles_ok(sm) else None)
+            if smi: built.append({"name": n[:40], "smiles": smi})
+        if built:
+            v = [x for x in (md.get("vectors") or md.get("layers") or []) if isinstance(x, str) and x in MOL_LAYERS][:8]
+            return {"mode": "organic", "mols": built, "vectors": v or ["ring"]}
+        if not any(re.match(r"^[A-Z][a-z]?\d*$", n) for n, _ in items) and not [f for f in clean if not _is_organic(f)]:
+            return None                                       # an organic compound we could not identify: no wrong picture
     if mode == "benzene" or any(re.sub(r"\s", "", f).upper() == "C6H6" for f in clean) or "benzene" in str(md.get("name", "")).lower():
         out["mode"] = "benzene"
     elif mode == "orbital" or md.get("orbital"):
@@ -2514,7 +2691,7 @@ _SEC_RE = {
     "space": r"\b(precess\w*|gyroscope|spinning top|top|cone|axle|3d|three[- ]dimension\w*|angular momentum|"
              r"rolling without slipping|jee ?adv\w*)\b",
     "chem": r"\b(lone pairs?|vsepr|bond angles?|molecul\w*|shape of|geometry of|hybridi[sz]\w*|sp[23]d?\d?|dipole|benzene|aromatic\w*|"
-            r"resonance|delocali[sz]\w*|orbitals?|d[- ]?z2|chemi\w*|covalent|ionic|[A-Z][a-z]?\d?[A-Z][a-z]?\d)\b",
+            r"resonance|delocali[sz]\w*|orbitals?|d[- ]?z2|chemi\w*|covalent|ionic|[A-Z][a-z]?\d?[A-Z][a-z]?\d|(meth|eth|prop|but|pent|hex|hept|oct|cyclo\\w*)(ane|ene|yne|anol|anal|anone|anoic acid|ylamine|yl ?benzene|yl ?amine)|methyl\\w*|ethyl\\w*|toluene|xylene|phenol|aniline|anisole|aspirin|benzoic|benzaldehyde|acetophenone|nitrobenzene|chlorobenzene|styrene|naphthalene|anthracene|pyridine|pyrrole|furan|thiophene|glucose|fructose|urea|chloroform|acetone|acetic acid|formic acid|carboxylic|aldehyde|ketone|ester|ether|amine|amide|nitrile|alcohol|functional groups?|structural formula|structure of|organic compound|uncertaint\\w*|heisenberg|electron (cloud|position|density)|position of (an |the )?electron|probability (cloud|density)|wave ?function|wave packet|de broglie|quantum (model|mechanic\\w*|number)|orbital (shape|picture)|bohr')\b",
     "fluid": r"\b(bernoulli|venturi|continuity|torricelli|efflux|buoyan\w*|archimedes|floats?|floating|viscosity|viscous|terminal velocity|"
              r"stokes|fluids?|liquid|density)\b",
     "thermo": r"\b(isothermal|adiabatic|isobaric|isochoric|carnot|piston|p-?v|thermodynamic\w*|ideal gas|heat engine|first law|"
@@ -2707,6 +2884,74 @@ def auto_stack(q: str) -> dict | None:
     calc = [{"f": f"a_{{{idA}}}", "q": f"a_{idA}", "u": "m/s²"}, {"f": f"a_{{{idB}}}", "q": f"a_{idB}", "u": "m/s²"}]
     sim = {"model": "system", "system": sysd, "vectors": sysd["vectors"], "facts": "; ".join(facts), "key": keys[0], "autocalc": calc}
     return {"sim": sim, "facts": "; ".join(facts), "key": keys[0], "keys": keys, "unit": "N", "Fmax": Fmax, "aA": aA, "aB": aB}
+
+def auto_train(q: str) -> dict | None:
+    """A row of n blocks on a floor — touching each other and pushed, or joined by strings and pulled — by a horizontal force.
+    Works out the common acceleration and every contact force / tension exactly, and builds the row."""
+    if re.search(r'\b(pulley|incline|inclined|slope|ramp|spring|on top of|placed on top|hanging|hangs|vertical)\b', q, re.I): return None
+    touch = re.search(r'\b(in contact|touching|side by side|placed together|kept together|adjacent|contact force)\b', q, re.I)
+    tied = re.search(r'\b(connected|joined|tied|attached)\b[^.]{0,40}\b(strings?|threads?|ropes?|cords?|wires?)\b|\btensions?\b', q, re.I)
+    if not (touch or tied) or (touch and tied and not re.search(r'contact', q, re.I)): return None
+    kind = "string" if tied and not touch else "contact"
+    qq = re.sub(r'\b(?:take\s+)?g\s*(?:=|is|as)\s*\d+(?:\.\d+)?', ' ', q, flags=re.I)
+    g = _numval(r'\bg\s*(?:=|is|as)\s*(\d+(?:\.\d+)?)', q) or 9.8
+    lst = re.search(r'(\d+(?:\.\d+)?)\s*(?:kg)?(?:\s*(?:,|and|,\s*and)\s*(\d+(?:\.\d+)?)\s*(?:kg)?)+\s*kg\b', qq)   # "1 kg, 2 kg and 3 kg" / "1, 2 and 3 kg"
+    ms = [float(x) for x in re.findall(r'\d+(?:\.\d+)?', lst.group(0))] if lst else []
+    if len(ms) < 2:                                 # m1 = 2 kg, m2 = 3 kg … (references like "the 1 kg block" are not new blocks)
+        ms = [float(x) for x in re.findall(r'(\d+(?:\.\d+)?)\s*kg\b', re.sub(r'\bthe\s+\d+(?:\.\d+)?\s*kg\s+(?:block|mass)', ' ', qq, flags=re.I))]
+    if not 2 <= len(ms) <= 6: return None
+    Fm = re.search(r'(?:F\s*=\s*|force\s*(?:of\s*)?(?:F\s*=\s*)?|push(?:ed)?\s*(?:with|by)?\s*(?:a\s*)?(?:force\s*(?:of\s*)?)?|pull(?:ed)?\s*(?:with|by)?\s*(?:a\s*)?(?:force\s*(?:of\s*)?)?)(\d+(?:\.\d+)?)\s*N\b', qq, re.I) \
+         or re.search(r'(\d+(?:\.\d+)?)\s*N\s+(?:horizontal\s+)?(?:force|push|pull)', qq, re.I)
+    if not Fm: return None
+    F = float(Fm.group(1))
+    names = re.search(r'\bblocks?\s+([A-Z])\s*,\s*([A-Z])(?:\s*,\s*([A-Z]))?(?:\s*,\s*([A-Z]))?\s*(?:,?\s*and\s+([A-Z]))?', q)
+    ids = [x for x in names.groups() if x] if names else []
+    if len(ids) != len(ms): ids = [chr(65 + i) for i in range(len(ms))]
+    mu = 0.0
+    m2 = re.search(r'(?:coefficient of (?:kinetic )?friction|μ|mu)[^.\d]{0,50}?(\d*\.\d+|\d+)', qq, re.I)
+    if m2 and not re.search(r'\b(smooth|frictionless)\b', qq, re.I): mu = float(m2.group(1))
+    # which block the force is on: named by letter or mass; else the first block (push) / the last (pull)
+    on = None
+    mo = re.search(r'(?:on|to)\s+(?:the\s+)?(?:block\s+)?([A-Z])\b(?!\w)', q)
+    if mo and mo.group(1) in ids: on = ids.index(mo.group(1))
+    mo2 = re.search(r'(?:on|to)\s+(?:the\s+)?(\d+(?:\.\d+)?)\s*kg\s+block', qq, re.I)
+    if on is None and mo2 and float(mo2.group(1)) in ms: on = ms.index(float(mo2.group(1)))
+    mo3 = re.search(r'(?:pulls?|pushe?s?|pulling|pushing|applied\s+(?:on|to)|acts?\s+on|on)\s+(?:the\s+)?(?:block\s+)?m_?(\d)\b', qq, re.I)
+    if on is None and mo3 and 1 <= int(mo3.group(1)) <= len(ms): on = int(mo3.group(1)) - 1                    # "F pulls m1"
+    if on is None and re.search(r'\b(last|rightmost|right)\b', qq, re.I): on = len(ms) - 1
+    if on is None: on = 0 if kind == "contact" else len(ms) - 1
+    if on not in (0, len(ms) - 1): return None
+    order = list(range(len(ms)))
+    if (kind == "contact" and on != 0) or (kind == "string" and on != len(ms) - 1): order = order[::-1]     # force always acts at the correct end, towards +x
+    M = sum(ms); fr = mu * M * g
+    if F <= fr + 1e-9: return None
+    a = (F - fr) / M
+    facts = [f"total mass {' + '.join(_fmt(m) for m in ms)} = {_fmt(M)} kg" + (f"; floor friction μMg = {_fmt(mu)}×{_fmt(M)}×{_fmt(g)} = {_fmt(fr)} N" if mu else "; smooth floor"),
+             f"common acceleration a = {'(F − μMg)' if mu else 'F'}/M = {'(' + _fmt(F) + ' − ' + _fmt(fr) + ')' if mu else _fmt(F)}/{_fmt(M)} = {_fmt(a)} m/s²"]
+    keys = [_fmt(a)]; forces_between = []
+    seq = [order[i] for i in range(len(order))]
+    for k in range(len(seq) - 1):
+        if kind == "contact":       # the push on everything ahead of this contact
+            rest = seq[k + 1:]; val = sum(ms[i] for i in rest) * (a + mu * g)
+            facts.append(f"contact force between {ids[seq[k]]} and {ids[seq[k+1]]} = (mass ahead {_fmt(sum(ms[i] for i in rest))} kg) × {'(a + μg)' if mu else 'a'} = {_fmt(val)} N")
+        else:                       # the pull on everything behind this string
+            behind = seq[:k + 1]; val = sum(ms[i] for i in behind) * (a + mu * g)
+            facts.append(f"tension in the string between {ids[seq[k]]} and {ids[seq[k+1]]} = (mass behind {_fmt(sum(ms[i] for i in behind))} kg) × {'(a + μg)' if mu else 'a'} = {_fmt(val)} N")
+        keys.append(_fmt(val)); forces_between.append(val)
+    w, h, gap = 1.0, .75, (0 if kind == "contact" else .8)
+    bodies, links = [], []
+    for j, i in enumerate(seq):
+        x = j * (w + gap)
+        bodies.append({"id": ids[i], "shape": "box", "m": ms[i], "x": round(x, 4), "y": h / 2, "w": w, "h": h, "label": f"{ids[i]} · {_fmt(ms[i])} kg"})
+        if kind == "string" and j:
+            links.append({"id": f"S{j}", "type": "string", "a": ids[seq[j - 1]], "b": ids[i], "atA": [round((j - 1) * (w + gap) + w / 2, 4), h / 2], "atB": [round(x - w / 2, 4), h / 2]})
+    end = ids[seq[0]] if kind == "contact" else ids[seq[-1]]
+    sysd = {"bodies": bodies, "surfaces": [{"id": "floor", "from": [-2, 0], "to": [80, 0], "mu": mu}], "links": links,
+            "forces": [{"id": "F", "on": end, "fx": F, "fy": 0, "label": f"F = {_fmt(F)} N"}], "g": g, "duration": 2.5, "components": False,
+            "vectors": ["F", "N", "T"] + (["f"] if mu else [])}
+    calc = [{"f": "a", "q": f"a_{end}", "u": "m/s²"}] + ([{"f": f"T_{{{k+1}}}", "q": f"T_S{k+1}", "u": "N"} for k in range(min(2, len(links)))] if kind == "string" else [])
+    sim = {"model": "system", "system": sysd, "vectors": sysd["vectors"], "facts": "; ".join(facts), "key": keys[0], "autocalc": calc}
+    return {"sim": sim, "facts": "; ".join(facts), "key": keys[0], "keys": keys, "unit": "m/s²", "kind": kind}
 
 def auto_motion(q: str) -> dict | None:
     """'A 2 kg block moves at 10 m/s… R = −8v' → one body on a floor with that force, exactly as stated."""
@@ -2931,7 +3176,25 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
               "the 6 π electrons are delocalised over all six carbons — the double bonds do NOT flip back and forth and nothing "
               "spins; the resonance structures are imaginary limits of one real hybrid with all C–C = 139 pm; the electrons only "
               "circulate (ring current) when a magnetic field is applied, which is why benzene's protons appear downfield (~7.3 ppm) "
-              "in NMR. Use 'board' or 'graph' kinds for other chemistry (reaction mechanisms, equilibria, kinetics graphs, "
+              "in NMR.\n"
+              "ANY ORGANIC COMPOUND (methylbenzene/toluene, phenol, aniline, aspirin, ethanol, acetic acid, glucose…) — to draw it, compare "
+              "it, or show its functional groups: "
+              '{"model":"molecule","molecule":{"mode":"organic","mols":[{"name":"methylbenzene","smiles":"Cc1ccccc1"}],"vectors":["ring"]}} '
+              "— give the usual NAME and a correct SMILES (1–3 molecules, side by side). The page builds every atom and every hydrogen "
+              "itself, draws aromatic rings with the circle (layer 'kekule' shows the alternating double bonds instead) and finds the "
+              "functional groups. Parts for 'show': ring1, ring2…, methyl, hydroxyl, carboxyl, carbonyl, aldehyde, ester, ether, nitro, "
+              "amino, amide, halogen, nitrile, alkene, alkyne, mol (with m0_, m1_… in front when there are several molecules). Layers: "
+              "ring, kekule, hydrogens. Use 'benzene' mode only for benzene's own resonance/aromaticity story.\n"
+              "WHERE IS THE ELECTRON — orbitals as probability, the quantum model of the atom, the uncertainty principle: model 'quantum'. "
+              '{"model":"quantum","params":{"mode":"cloud","orbital":"1s|2s|2p|3s|3p|3d"},"vectors":["plot"]}: dots appear one by one, '
+              "each the electron's position found by ONE measurement; thousands build the cloud, and the radial probability graph "
+              "P(r) fills in under the theory curve (most probable distance a₀ = 52.9 pm for 1s; radial nodes for 2s, 3s…). Layers: "
+              "plot, bohr (the Bohr orbit, to contrast), nodes. Parts: cloud, nucleus, latest, plot, rmp, bohr, node, count; event "
+              "'built'. Or {\"model\":\"quantum\",\"params\":{\"mode\":\"packet\"}}: Heisenberg — a wave packet whose position spread "
+              "Δx squeezes while the momentum spread Δp widens (and back), Δx·Δp = ħ/2 shown live; parts wave, dx, pdist, dp, "
+              "product; events narrow, wide. Be exact: an electron has no definite path; Δx·Δp ≥ ħ/2 (= h/4π); the cloud is |ψ|²; "
+              "the Bohr radius is only the MOST PROBABLE distance for 1s, not an orbit.\n"
+              "Use 'board' or 'graph' kinds for other chemistry (reaction mechanisms, equilibria, kinetics graphs, "
               "electrochemistry, titration curves, energy-profile diagrams, MO diagrams).\n"
               "FLUIDS: model 'fluid' with params.setup = 'pipe' (continuity + Bernoulli, Venturi: A1, A2 in cm², v1 m/s, rho), "
               "'tank' (Torricelli efflux: H water height, h hole depth below surface, m), 'buoyancy' (floating/sinking block: "
@@ -2999,7 +3262,7 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
            (f"\n\nA careful worked solution (already checked). Build the visual explanation from it — same set-up, same "
             f"numbers, same final answer (only change something if it is definitely wrong):\n{solution[:5000]}" if solution else "")
     # when the simulator can work the problem exactly, the explanation must agree with it
-    pend = auto_pendulum(query) or auto_stack(query)
+    pend = auto_pendulum(query) or auto_stack(query) or auto_train(query)
     pre = None if pend else auto_motion(query)
     key = None; key_unit = "m"
     if pend:
@@ -3012,11 +3275,18 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
                  if pend["sim"]["model"] == "pendulum" else
                  "\n\nEXACT RESULTS worked out by the simulator (your board, steps, explain and answer MUST agree with these — every "
                  "number): " + pend["facts"] + ". THE PICTURE is already built: the upper block resting on a long lower block on the floor, "
+                 + ("a row of blocks on the floor, " + ("touching; when paused they pull apart a little so each block's own forces "
+                    "show — the push between neighbours appears as an equal and opposite pair N₁, N₂…" if pend.get("kind") == "contact" else
+                    "joined by strings; tensions T on each block") + ", F on the end block. Parts for 'show': the block ids, F, the strings S1, S2…; "
+                    "vectors N, T, F, f, mg, a. Teach: the whole row first (a = F/M), then each contact force / tension as the force needed to "
+                    "accelerate everything ahead of it (or behind it). Write the answer as plain text with every value."
+                    if pend.get("kind") else "")
+                 + ("" if pend.get("kind") else
                  "the force F on the block the question says. Parts for 'show': the block ids, F, floor; vectors mg, N, f (friction "
                  "between the blocks — forward on one, backward on the other: Newton's third law), F, a. Teach: why friction is what "
                  "drags the other block, the largest friction possible, the largest common acceleration, F_max, then what happens at "
                  "the given force (together or slipping) and each acceleration. Write the answer as plain text, e.g. "
-                 "'F_max = 20 N; at F = 25 N: a_A = 4 m/s², a_B = 5.67 m/s²'.")
+                 "'F_max = 20 N; at F = 25 N: a_A = 4 m/s², a_B = 5.67 m/s²'."))
     if pre:
         tmp = {"model": "system", "system": pre}
         try: annotate_motion(tmp, query)
@@ -3090,6 +3360,12 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
             st = str((sd.get("params") or {}).get("setup") or sd.get("setup") or "pipe").lower()
             prm["setup"] = next((k for k, w in (("tank", "tank|torricelli|efflux|hole"), ("buoyancy", "buoy|float|archimedes"),
                                                 ("viscous", "viscous|stokes|terminal"), ("pipe", "pipe|venturi|bernoulli|continuity")) if re.search(w, st)), "pipe")
+        if sd["model"] == "quantum":
+            pp = sd.get("params") or {}
+            md_ = str(pp.get("mode") or sd.get("mode") or "cloud").lower()
+            prm["mode"] = "packet" if re.search(r"packet|uncertain|heisenberg|momentum", md_) else "cloud"
+            ob = re.sub(r"[^0-9a-z]", "", str(pp.get("orbital") or sd.get("orbital") or "1s").lower())[:3]
+            prm["orbital"] = ob if ob in ("1s", "2s", "2p", "3s", "3p", "3d") else "1s"
         if sd["model"] == "thermo":
             pr = str((sd.get("params") or {}).get("process") or sd.get("process") or "isothermal").lower()
             prm["process"] = next((k for k in ("isothermal", "adiabatic", "isobaric", "isochoric", "carnot") if k[:5] in pr), "carnot" if "cycle" in pr else "isothermal")
