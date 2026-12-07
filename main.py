@@ -2315,6 +2315,9 @@ def scene_wanted(q: str) -> bool:
     if re.search(r"\b(" + _CV_SEC + r")\b", q, re.I) and (TEACH_RE.search(q) or VIS_ASK_RE.search(q) or SOLVE_RE.search(q) or
             re.search(r"\b(show|draw|find|calculate|compare|why|how|working|principle|construction|derive|state)\b", q, re.I)):
         return True                                                    # any other physics / chemistry concept: a custom animation
+    if re.search(r"\b(" + _S3_SEC + r")\b", q, re.I) and (TEACH_RE.search(q) or VIS_ASK_RE.search(q) or SOLVE_RE.search(q) or
+            re.search(r"\b(show|draw|find|calculate|compare|why|how|derive|state|visuali[sz]e|3d)\b", q, re.I)):
+        return True                                                    # anything that needs depth: a 3D animation
     model_word = re.search(r'\b(pendulum|oscillat\w*|swing\w*|bob|simple harmonic|shm|spring|projectile|thrown|launched|trajectory|'
                            r'free fall|inclined? plane|incline|block on|friction|circular motion|centripetal|revolv\w*|orbit\w*|'
                            r'lens(es)?|mirrors?|ray diagram|image formation|focal length|magnification|blocks?|pulley|atwood|string|'
@@ -2995,6 +2998,113 @@ def _canvas_feedback(cand: dict) -> str:
         errs.append("no step changes anything — use 'set' in steps so the picture moves as it is explained")
     return "; ".join(errs[:6])
 
+
+# ── 3D CUSTOM ANIMATION: solids, cuts (conic sections), surfaces, space curves, vectors, lattices, molecules in space ──
+S3_TYPES = {"sphere", "cone", "cylinder", "box", "plane", "surface", "curve", "section", "line", "arrow", "point", "label", "axes",
+            "atom", "bond", "lattice", "mesh"}
+S3_NUMS = {"r": (0.01, 100), "h": (0.01, 200), "w": (0.01, 200), "d": (0.01, 200), "tilt": (-180, 180), "rot": (-720, 720), "spin": (-360, 360),
+           "opacity": (0, 1), "angle": (1, 89), "size": (0.01, 200), "scale": (-50, 50), "len": (0.1, 200), "order": (1, 3), "t1": (-1e4, 1e4), "at": (-1e4, 1e4)}
+_S3_SEC = (r"conic sections?|conics?|section of (a |the )?cone|cutting (a |the )?cone|double cone|degenerate conics?|eccentricity|directrix|"
+           r"cross[- ]sections?|solids? of revolution|3d|3-d|three[- ]dimension\w*|in space|planes? in space|direction (cosines|ratios)|skew lines|"
+           r"angle between (two )?planes|equation of (a )?plane|shortest distance between|volume of (a |the )?(cone|sphere|cylinder|cuboid|cube|prism|pyramid|frustum)|"
+           r"surface area of|frustum|polyhedr\w*|prisms?|pyramids?|tetrahedr\w*|octahedr\w*|platonic|helix|helical|paraboloid|hyperboloid|ellipsoid|saddle|"
+           r"multivariable|partial derivatives?|z ?= ?f ?\(x, ?y\)|z ?= ?\w|surfaces? (of|plot)|level curves?|vectors? in (3d|space)|cross product|scalar triple|right[- ]hand (rule|thumb)|"
+           r"magnetic field (lines )?(around|of|due to) (a |an )?(straight |long |infinite |circular |current[- ]carrying )*(wire|conductor|solenoid|loop|coil)|crystal lattices?|unit cells?|packing|hcp|ccp|close[- ]packed|voids?|"
+           r"tetrahedral|octahedral|square planar|trigonal bipyramidal|3d shape|spatial|stereo\w*|chiral\w*|enantiomers?|isomers? in 3d")
+def _v3(v, lo=-1000, hi=1000):
+    try: return [_num(v[0], lo, hi, 0), _num(v[1], lo, hi, 0), _num(v[2], lo, hi, 0)] if isinstance(v, (list, tuple)) and len(v) >= 3 else None
+    except Exception: return None
+def _s3_obj(o: dict, i: int, ids: set) -> dict | None:
+    if not isinstance(o, dict): return None
+    t = str(o.get("type") or "").lower()
+    t = {"ball": "sphere", "cuboid": "box", "cube": "box", "double cone": "cone", "slice": "plane", "cut": "section", "intersection": "section",
+         "vector": "arrow", "segment": "line", "dot": "point", "text": "label", "polyhedron": "mesh", "helix": "curve", "unit cell": "lattice"}.get(t, t)
+    if t not in S3_TYPES: return None
+    oid = re.sub(r"\W", "", str(o.get("id") or f"o{i}"))[:12] or f"o{i}"
+    if not re.match(r"^[A-Za-z]", oid) or oid in ids or oid == "camera": oid = f"o{i}"
+    out = {"id": oid, "type": t}
+    for k, (lo, hi) in S3_NUMS.items():
+        if o.get(k) is not None:
+            v = _num(o.get(k), lo, hi)
+            if v is not None: out[k] = round(v, 4)
+    if t == "box" and isinstance(o.get("size"), list): out["size"] = [_num(x, .01, 200, 1) for x in o["size"][:3]]
+    for k in ("c", "a", "b", "axis", "normal"):
+        v = _v3(o.get(k) if k != "c" else (o.get("c") if o.get("c") is not None else o.get("p", o.get("center"))))
+        if v: out[k] = v
+    if t == "cone" and o.get("double") is False: out["double"] = False
+    if o.get("caps") is False: out["caps"] = False
+    for k in ("color", "fill"):
+        c = str(o.get(k) or "").strip().lower()
+        if c in CV_COLORS or re.match(r"^#[0-9a-f]{6}$", c): out[k] = c
+    for k, n in (("text", 80), ("label", 50), ("expr", 90), ("ex", 90), ("ey", 90), ("ez", 90), ("el", 2)):
+        if o.get(k) is not None and str(o[k]).strip(): out[k] = str(o[k]).strip()[:n]
+    if o.get("label") is False and t == "section": out["label"] = False
+    if str(o.get("kind") or "").lower() in ("sc", "bcc", "fcc"): out["kind"] = str(o["kind"]).lower()
+    for k in ("xr", "yr", "tr"):
+        if isinstance(o.get(k), list) and len(o[k]) == 2:
+            a, b = _num(o[k][0], -1e4, 1e4), _num(o[k][1], -1e4, 1e4)
+            if a is not None and b is not None and b > a: out[k] = [a, b]
+    if isinstance(o.get("pts"), list): out["pts"] = [p_ for p_ in (_v3(q) for q in o["pts"][:200]) if p_]
+    if t == "mesh":
+        out["verts"] = [p_ for p_ in (_v3(q) for q in (o.get("verts") or [])[:80]) if p_]
+        out["faces"] = [[int(x) for x in f if isinstance(x, (int, float)) and 0 <= int(x) < len(out["verts"])][:8] for f in (o.get("faces") or [])[:80] if isinstance(f, list)]
+    for k in ("plane", "of"):
+        if o.get(k): out[k] = re.sub(r"\W", "", str(o[k]))[:12]
+    if isinstance(o.get("names"), list): out["names"] = [str(x).strip()[:30] for x in o["names"][:6] if str(x).strip()]
+    if o.get("dash"): out["dash"] = True
+    return out
+
+def sanitize_scene3d(sd: dict) -> dict | None:
+    cv = sd.get("scene3d") if isinstance(sd.get("scene3d"), dict) else (sd.get("params") if isinstance(sd.get("params"), dict) and sd["params"].get("objects") else sd)
+    objs, ids = [], set()
+    for i, o in enumerate((cv.get("objects") or [])[:40]):
+        c = _s3_obj(o, i, ids)
+        if c: objs.append(c); ids.add(c["id"])
+    objs = [o for o in objs if o["type"] != "section" or (o.get("plane") in ids and o.get("of") in ids)]
+    if len(objs) < 2: return None
+    cam = cv.get("camera") if isinstance(cv.get("camera"), dict) else {}
+    camera = {k: _num(cam.get(k), lo, hi) for k, (lo, hi) in (("yaw", (-360, 360)), ("pitch", (-89, 89)), ("zoom", (.3, 4)), ("spin", (-60, 60))) if cam.get(k) is not None}
+    if _v3(cam.get("target")): camera["target"] = _v3(cam.get("target"))
+    return {"objects": objs, **({"camera": camera} if camera else {}), **({"read": str(cv.get("read"))[:160]} if cv.get("read") else {})}
+
+def _s3_set(lst, ids: set) -> list:
+    out = []
+    for ch in (lst if isinstance(lst, list) else [])[:12]:
+        if not isinstance(ch, dict): continue
+        cid = str(ch.get("id"))
+        if cid == "camera":
+            c = {"id": "camera", **{k: _num(ch[k], lo, hi) for k, (lo, hi) in (("yaw", (-720, 720)), ("pitch", (-89, 89)), ("zoom", (.3, 4)), ("spin", (-60, 60))) if ch.get(k) is not None}}
+            if len(c) > 1: out.append(c)
+            continue
+        if cid not in ids: continue
+        c = _s3_obj({**ch, "type": "sphere", "id": "x"}, 0, set()) or {}
+        c = {k: v for k, v in c.items() if k not in ("type", "id") and k in ch}
+        for k in ("c", "a", "b", "normal"):
+            if _v3(ch.get(k)): c[k] = _v3(ch[k])
+        if ch.get("text") is not None: c["text"] = str(ch["text"])[:80]
+        if ch.get("label") is not None: c["label"] = str(ch["label"])[:50]
+        if c: out.append({"id": cid, **c})
+    return out
+
+def _scene3d_feedback(cand: dict) -> str:
+    sd = cand.get("sim") if isinstance(cand, dict) and isinstance(cand.get("sim"), dict) else None
+    if not sd or sd.get("model") != "scene3d": return ""
+    cv = sanitize_scene3d(sd)
+    if not cv: return "the 3D animation needs at least 2 valid objects of the listed types (a section needs a plane id and the solid's id)"
+    ids = {o["id"] for o in cv["objects"]} | {"camera"}; errs = []
+    raw = (sd.get("scene3d") or sd.get("params") or sd).get("objects") or []
+    bad = [str(o.get("type")) for o in raw if isinstance(o, dict) and str(o.get("type") or "").lower() not in S3_TYPES | {"ball", "cuboid", "cube", "double cone", "slice", "cut", "intersection", "vector", "segment", "dot", "text", "polyhedron", "helix", "unit cell"}]
+    if bad: errs.append(f"unknown 3D object types {sorted(set(bad))[:5]}")
+    for j, st in enumerate(cand.get("steps") or []):
+        if not isinstance(st, dict): continue
+        sh = str(st.get("show") or "")
+        if sh and not re.match(r"^L\d+$", sh) and sh not in ids: errs.append(f"step {j+1} shows '{sh}', which is not an object id")
+        for ch in ((st.get("sim") or {}).get("set") or []) if isinstance(st.get("sim"), dict) else []:
+            if isinstance(ch, dict) and str(ch.get("id")) not in ids: errs.append(f"step {j+1} changes '{ch.get('id')}', which is not an object id")
+    if not any(isinstance(st, dict) and isinstance(st.get("sim"), dict) and st["sim"].get("set") for st in cand.get("steps") or []):
+        errs.append("no step changes anything — use 'set' in steps (tilt a plane, move a point, turn the camera) so it moves as it is explained")
+    return "; ".join(errs[:6])
+
 HARD_RE = re.compile(r'\b(jee ?adv\w*|advanced (exam|paper|level)|olympiad|irodov|inpho|ipho|imo|kvpy|putnam|'
                      r'which of the following (statements? )?(is|are|is/are|is\(are\)) (true|correct|incorrect|false)|statements?\s*\(s\)|'
                      r'is\(are\)|more than one (correct|option)|one or more (correct )?options?|hardest|toughest|legendary|tricky)\b', re.I)
@@ -3028,7 +3138,7 @@ _SCENE_IDS = re.compile(r'^[A-Za-z][\w]{0,11}$')
 # The scene manual is long; each question only needs the parts for its topic (saves most of the input tokens).
 _SEC_MARKS = [("sim", "Use kind 'sim'"), ("system", "For anything with SEVERAL bodies"), ("space", "For 3D problems"),
               ("chem", "CHEMISTRY"), ("fluid", "FLUIDS:"), ("thermo", "THERMODYNAMICS:"), ("plots", "Any 'sim' may add"),
-              ("ganim", "ANIMATED GRAPHS"), ("canvas", "CUSTOM ANIMATION"), ("tail", "Write the 'say' text")]
+              ("ganim", "ANIMATED GRAPHS"), ("canvas", "CUSTOM ANIMATION"), ("scene3d", "3D ANIMATION"), ("tail", "Write the 'say' text")]
 _SEC_RE = {
     "system": r"\b(particle|body|object|car|train|bus|ball|stone|bullet|lift|moves?|moving|travels?|slides?|decelerat\w*|retard\w*|"
               r"resist\w*|drag|brakes?|speed|velocity|distance|displacement|halved|comes? to rest|work done|energy|"
@@ -3052,6 +3162,7 @@ _SEC_RE = {
 _SEC_RE["chem"] = r"\b(" + _ATOM_RE + "|" + _MO_RE + r")\b|" + _SEC_RE["chem"]
 _SEC_RE["sim"] = r"\b(" + _WAVE_RE + r")\b|" + _SEC_RE["sim"]
 _SEC_RE["canvas"] = r"\b(" + _CV_SEC + r")\b"
+_SEC_RE["scene3d"] = r"\b(" + _S3_SEC + r")\b"
 
 def _scene_manual(system: str, topic: str) -> str:
     idx = [(k, system.find(m)) for k, m in _SEC_MARKS]
@@ -3678,6 +3789,26 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
               "amp, at…), so make things appear (opacity 0 → 1), move, grow, light up, decay, react. Step 1 shows the set-up; the middle "
               "steps change ONE thing each while saying why; 'show' names the object id being talked about. Values you show must be "
               "worked out correctly (put the working on the board).\n"
+              "3D ANIMATION — when the idea needs DEPTH and no model above fits (conic sections as cuts of a double cone, solids, "
+              "cross-sections, volumes, planes and lines in space, vectors and cross products, surfaces z = f(x, y), helices, magnetic "
+              "fields around wires, crystal lattices and voids, 3D shapes of molecules and complexes, chirality): FIRST think through what "
+              "the 3D picture must show and how it should change, THEN use kind 'sim' with model 'scene3d': {\"model\":\"scene3d\",\"scene3d\":"
+              "{\"objects\":[…],\"camera\":{\"yaw\":-35,\"pitch\":22,\"zoom\":1,\"spin\":10},\"read\":\"one-line summary\"}}. World units, z UP; "
+              "the page frames everything, lights and shades every face, turns the view slowly (spin, degrees per second; 0 = still) and "
+              "lets the student drag to turn it. Objects {\"id\",\"type\",\"names\":[words the voice uses],\"label\",\"color\",\"opacity\" 0–1}: "
+              "sphere{c:[x,y,z],r}, cone{c: apex,axis:[0,0,1],h: height of each nappe,angle: half-angle °,double: true}, cylinder{c,r,h,axis}, "
+              "box{c,size:[x,y,z]}, plane{c,tilt: ° from horizontal,rot: ° about z (or normal:[x,y,z]),w,h} (use opacity .35 so things show "
+              "through), section{plane: plane id,of: cone/cylinder/sphere id} — the page computes the EXACT cut, draws it boldly and names "
+              "it (circle, ellipse, parabola, hyperbola) with its eccentricity e, live as the plane moves; surface{expr in x and y,xr,yr,c}, "
+              "curve{pts:[[x,y,z]…]} or curve{ex,ey,ez in t,tr:[t0,t1],t1 (grow it by gliding t1)}, line{a,b,dash}, arrow{a,b,label} "
+              "(vectors, forces, fields), point{c,label}, label{c,text}, axes{len}, atom{c,el:'C',r} and bond{a,b,order} for molecules, "
+              "lattice{c,size,kind:sc|bcc|fcc}, mesh{verts:[[x,y,z]…],faces:[[0,1,2]…]} for any polyhedron. Every step changes the scene "
+              "while it is explained: \"sim\":{\"set\":[{\"id\":\"cut\",\"tilt\":40},{\"id\":\"camera\",\"yaw\":20,\"pitch\":10,\"zoom\":1.4},"
+              "{\"id\":\"P\",\"c\":[1,0,2]},{\"id\":\"s1\",\"opacity\":1},{\"id\":\"helix\",\"t1\":12}]} — numbers and [x,y,z] glide smoothly. "
+              "CONIC SECTIONS, the classic film: a double cone (angle 35, h 3) and a plane centred on the axis ABOVE the apex (c:[0,0,1.4], w 6), with a section of the two; "
+              "steps tilt the plane: 0 (horizontal) → circle, 25 → ellipse, 55 = 90 − cone angle → parabola (plane parallel to a "
+              "generator), 75 → hyperbola (cuts both nappes); turn the camera to look at each cut. Name the part you talk about ('show' "
+              "= its id). Values you state must be worked out correctly (board).\n"
               "Write the 'say' text as a teacher speaking: one idea per sentence, and name each part as you talk about it "
               "(\"the velocity\", \"gravity, mg\", \"the tension\", \"at the highest point\", \"the ray parallel to the axis\") — "
               "the page points at whatever you name, at the moment you say it.\n"
@@ -3700,7 +3831,7 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
               "on a curve (the page computes y). Steps speak naturally, like a friendly teacher; maths in steps may use $..$. "
               f"Work the answer out carefully and double-check it. Language: {language or 'English'}.")
     system = _scene_manual(system, f"{query} {ctx[-600:]} {solution[:1500]}")
-    custom = "CUSTOM ANIMATION" in system                 # no model of its own: think it through, then design the picture
+    custom = "CUSTOM ANIMATION" in system or "3D ANIMATION" in system   # no model of its own: think it through, then design the picture
     user = "QUESTION TO EXPLAIN: " + query + \
            (f"\n\n(Earlier conversation — background only; use its topic only if the question above does not name one):\n{ctx}" if ctx else "") + \
            (f"\n\nA careful worked solution (already checked). Build the visual explanation from it — same set-up, same "
@@ -3757,7 +3888,7 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
         d = cand
         if attempt == 0:                                    # a reaction mechanism must be chemically right: balanced, every arrow real
             mfb = _mech_feedback(cand)
-            fb = mfb or _canvas_feedback(cand)
+            fb = mfb or _canvas_feedback(cand) or _scene3d_feedback(cand)
             if fb:
                 print(f"[scene] needs fixing: {fb[:300]}")
                 user += ("\n\nYOUR ANIMATION HAS MISTAKES — fix them and reply with the complete JSON again: " + fb + "." +
@@ -3798,6 +3929,9 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
     if isinstance(sd, dict) and sd.get("model") in ("molecule", "chem", "chemistry"):
         md = sanitize_molecule(sd.get("molecule") or sd)
         if md: sim = {"model": "molecule", "molecule": md, "vectors": md["vectors"]}
+    elif isinstance(sd, dict) and sd.get("model") == "scene3d":
+        s3 = sanitize_scene3d(sd)
+        if s3: sim = {"model": "scene3d", "params": s3, "vectors": []}
     elif isinstance(sd, dict) and sd.get("model") == "canvas":
         cvd = sanitize_canvas(sd)
         if cvd: sim = {"model": "canvas", "params": cvd, "vectors": []}
@@ -3854,6 +3988,12 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
             if a.get("rate") is not None: act["rate"] = _num(a["rate"], .05, 3, 1)
             if a.get("until") in ("squeezed", "flip", "arrows", "stage", "end", "spread"): act["until"] = a["until"]
             if isinstance(a.get("vectors"), list): act["vectors"] = [v for v in a["vectors"] if v in MOL_LAYERS][:8]
+            if act: o["sim"] = act
+        elif sim and sim["model"] == "scene3d" and isinstance(a, dict):
+            act = {k: a[k] for k in ("do",) if a.get(k) in ("play", "pause")}
+            if a.get("until") == "settled": act["until"] = "settled"
+            cs = _s3_set(a.get("set"), {o["id"] for o in sim["params"]["objects"]})
+            if cs: act["set"] = cs
             if act: o["sim"] = act
         elif sim and sim["model"] == "canvas" and isinstance(a, dict):
             act = {k: a[k] for k in ("do",) if a.get(k) in ("play", "pause")}
@@ -4076,7 +4216,24 @@ def make_mindmap(query: str, language: str, extra: str = "", ctx: str = "", expa
         return {"c": tree["c"]} if tree else None
     tree = parse_outline(raw)
     if not tree: return None
-    return {"title": tree["t"], "root": tree}
+    return {"title": tree["t"], "root": tree, "layout": _mm_layout(query, tree)}
+
+def _mm_layout(query: str, tree: dict) -> str:
+    """A layout that suits the topic, so every mind map does not look the same (the page can switch it)."""
+    br = tree.get("c") or []
+    top = f"{query} {tree.get('t', '')}"
+    allt = top + " " + " ".join(b.get("t", "") for b in br)
+    deep = any(any(y.get("c") for y in (b.get("c") or [])) for b in br)
+    yrs = sum(1 for b in br if re.search(r"\b(1[0-9]{3}|20[0-9]{2}|[0-9]{3,4}\s*(bc|bce|ad|ce)|\d+(st|nd|rd|th) century|era|age|phase)\b", b.get("t", ""), re.I))
+    if re.search(r"\b(causes?|effects?|factors?|reasons?|problems?|why|impacts?|consequences|issues|risks?|challenges|advantages|disadvantages)\b", top, re.I) and len(br) <= 8 and not deep:
+        return "fishbone"
+    if yrs >= max(2, len(br) * .5) or re.search(r"\b(history|timeline|chronolog\w*|evolution of|revolution|war|freedom struggle|independence|dynast\w*|reign|life of|biography|milestones)\b", allt, re.I):
+        return "timeline"
+    if re.search(r"\b(types?|kinds?|classification|classif\w*|kingdoms?|hierarch\w*|organi[sz]ation|categor\w*|taxonom\w*|branches of|parts of|structure of|family tree|levels?)\b", allt, re.I):
+        return "tree"
+    if re.search(r"\b(process|steps?|how to|method|procedure|workflow|algorithm|plan|strategy|stages?|cycle)\b", top, re.I): return "logic"
+    if len(br) >= 7 and not deep: return "radial"
+    return "balanced"
 
 # ─────────────────────────────────────────────────────────────────────
 #  FLOWCHARTS — the AI writes a short outline once; the page draws it in many formats and edits it for free
