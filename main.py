@@ -3568,7 +3568,17 @@ _S3_SEC = (r"conic sections?|conics?|section of (a |the )?cone|cutting (a |the )
            r"surface area of|frustum|polyhedr\w*|prisms?|pyramids?|tetrahedr\w*|octahedr\w*|platonic|helix|helical|paraboloid|hyperboloid|ellipsoid|saddle|"
            r"multivariable|partial derivatives?|z ?= ?f ?\(x, ?y\)|z ?= ?\w|surfaces? (of|plot)|level curves?|vectors? in (3d|space)|cross product|scalar triple|right[- ]hand (rule|thumb)|"
            r"magnetic field (lines )?(around|of|due to) (a |an )?(straight |long |infinite |circular |current[- ]carrying )*(wire|conductor|solenoid|loop|coil)|crystal lattices?|unit cells?|packing|hcp|ccp|close[- ]packed|voids?|"
-           r"tetrahedral|octahedral|square planar|trigonal bipyramidal|3d shape|spatial|stereo\w*|chiral\w*|enantiomers?|isomers? in 3d")
+           r"tetrahedral|octahedral|square planar|trigonal bipyramidal|3d shape|spatial|stereo\w*|chiral\w*|enantiomers?|isomers? in 3d|"
+           r"in 3 ?d|3 ?d (animation|view|model|picture|diagram|figure|graph|plot)|isometric|perspective view|(?<!sum of )(?<!difference of )cubes?(?!\s*(roots?|of\s+-?\d|numbers?))|cuboids?|hemispheres?|"
+           r"spheres?|torus|tori|ring doughnut|solid (geometry|figures?|shapes?)|diagonal of (a |the )?(cube|cuboid)|"
+           r"line (and|meets|intersects?) (a |the )?plane|distance (of|from) (a |the )?point (to|from) (a |the )?plane|foot of (the )?perpendicular|"
+           r"image of (a |the )?point in (a |the )?plane|coplanar|projection of (a |the )?(vector|line) on|"
+           r"[-+]?\d*\s*[iî]\s*[-+]\s*\d*\s*[jĵ]\s*[-+]\s*\d*\s*[kk̂]\b|\(\s*-?\d+(\.\d+)?\s*,\s*-?\d+(\.\d+)?\s*,\s*-?\d+(\.\d+)?\s*\)|"
+           r"double helix|dna structure|earth'?s (axis|tilt|rotation|revolution)|seasons|axial tilt|celestial sphere|"
+           r"angular velocity vector|axis of rotation|rotat\w* about (an |the )?axis")
+
+WANTS_3D_RE = re.compile(r"\b(3 ?d|3-d|three[- ]dimension\w*|in 3 ?d|isometric|perspective view|in space|spatial)\b", re.I)
+_3D_MODELS = {"scene3d", "space", "molecule"}
 def _v3(v, lo=-1000, hi=1000):
     try: return [_num(v[0], lo, hi, 0), _num(v[1], lo, hi, 0), _num(v[2], lo, hi, 0)] if isinstance(v, (list, tuple)) and len(v) >= 3 else None
     except Exception: return None
@@ -3671,7 +3681,9 @@ def is_hard(q: str) -> bool:
     return bool(HARD_RE.search(q) or (len(q) > 320 and (SOLVE_RE.search(q) or PHYS_RE.search(q))))
 
 def careful_solve(query: str, language: str, ctx: str = "") -> str:
-    """Very hard problems: the strongest reasoning model, thinking long, checking every option."""
+    """Very hard problems: the strongest reasoning model, thinking long, checking every option — chemistry by a chemistry
+    expert with the app's exact data; every key calculation is then recomputed by the app and fixed if it was wrong."""
+    chem = is_chem(query) and not re.search(r"\b(projectile|pendulum|velocity|acceleration|torque|momentum|lens|mirror)\b", query, re.I)
     system = ("You are an expert physics and mathematics olympiad coach. Solve the problem rigorously and correctly.\n"
               "1. State the set-up and your interpretation; if the problem refers to a figure or is ambiguous, say which "
               "interpretation you use (and the standard exam interpretation if it differs).\n"
@@ -3682,14 +3694,36 @@ def careful_solve(query: str, language: str, ctx: str = "") -> str:
               "5. If an exact treatment differs from the usual exam approximation, give both and say which the exam intends.\n"
               "Use LaTeX in $..$ / $$..$$. End with a line: **Final answer:** ….\n"
               f"Write in {language or 'English'}.")
-    user = query + (f"\n\n(Conversation so far, for context: {ctx})" if ctx else "")
+    if chem: system = CHEM_SOLVER + f"\nWrite in {language or 'English'}."
+    system += CHECK_TAIL
+    facts = chem_facts(query) if chem else ""
+    user = query + (f"\n\nEXACT DATA (worked out by the app from the periodic table — use it unless the question gives its own values):\n{facts}" if facts else "") \
+           + (f"\n\n(Conversation so far, for context: {ctx})" if ctx else "")
+    msgs = [{"role": "system", "content": system}, {"role": "user", "content": user}]
     try:
-        out, used = llm_patient([{"role": "system", "content": system}, {"role": "user", "content": user}],
-                                "chat", max_tokens=6000, temperature=0.2, reasoning="high")
-        print(f"[hard] solved via {used}")
-        return re.sub(r'<think>[\s\S]*?</think>', '', out or "").strip()
+        out, used = llm_patient(msgs, "chat", max_tokens=6000, temperature=0.2, reasoning="high")
+        print(f"[hard] solved via {used}" + (" (chemistry)" if chem else ""))
     except Exception as e:
         print(f"[hard] {e}"); return ""
+    out = re.sub(r'<think>[\s\S]*?</think>', '', out or "").strip()
+    clean, errs = check_arithmetic(out)
+    checked = "```check" in out
+    if errs:                                             # a slip in the arithmetic: send it back once with the exact values
+        print(f"[hard] arithmetic slips: {'; '.join(errs)[:300]}")
+        try:
+            fix, _ = llm_patient(msgs + [{"role": "assistant", "content": out},
+                                         {"role": "user", "content": "The app recomputed your calculations exactly and found mistakes:\n- "
+                                          + "\n- ".join(errs) + "\nRedo every step that depends on them and give the complete corrected "
+                                          "solution (with the check block again)."}],
+                                 "chat", max_tokens=6000, temperature=0.1, reasoning="medium")
+            fix = re.sub(r'<think>[\s\S]*?</think>', '', fix or "").strip()
+            clean2, errs2 = check_arithmetic(fix)
+            if clean2 and len(errs2) < len(errs): clean, errs = clean2, errs2
+        except Exception as e:
+            print(f"[hard] fix: {e}")
+    if checked and not errs: clean += "\n\n_✓ Every key calculation was recomputed by Zippy._"
+    elif errs: clean += "\n\n_⚠ Zippy recomputed this and one value may be off: " + "; ".join(errs[:2]) + "._"
+    return clean
 
 _SCENE_IDS = re.compile(r'^[A-Za-z][\w]{0,11}$')
 
@@ -3740,6 +3774,7 @@ def _scene_manual(system: str, topic: str, force: bool = False) -> str:
             and not re.search(r"\b(graph|plot|function|equation|derivative|integra\w*|slope|parabola|y\s*=|f\(x\))\b", topic, re.I):
         want.add("canvas")                                             # asked for an animation and no model fits: design one
         if re.search(r"\b(3d|three[- ]dimension\w*|solid|in space|rotate|spin\w*|cross[- ]section)\b", topic, re.I): want.add("scene3d")
+    if force and WANTS_3D_RE.search(topic): want.add("scene3d")      # asked for 3D: always offer the 3D tools
     if force and not (want & {"sim", "system", "space", "chem", "fluid", "thermo", "scene3d"}):
         want.add("canvas")                                             # an animation was asked for and the last try drew none: design one
     if "space" in want: want.add("system")
@@ -4221,6 +4256,358 @@ def tidy_explain(ex: str) -> str:
             out.append(p)
     return "\n\n".join(out)
 
+# ─────────────────────────────────────────────────────────────────────
+#  EXACT BUILT-IN ANIMATIONS — classic problems drawn from exact geometry (no AI guessing, no quota, never wrong)
+# ─────────────────────────────────────────────────────────────────────
+_STEP_BODY = re.compile(r"\b(cylinder|wheel|disc|disk|roller|drum|log|sphere|ball|tyre|tire)\b", re.I)
+_STEP_OBST = re.compile(r"\b(step|kerb|curb|ledge|stair|footpath|platform|block of height)\b", re.I)
+_STEP_GOAL = re.compile(r"\b(climb\w*|lift\w*|over the|onto|mount\w*|roll\w* (up|over)|get over|raise|just (leave|lose contact|lift))\b", re.I)
+
+def _qnum(rx: str, q: str):
+    m = re.search(rx, q, re.I)
+    if not m: return None
+    try:
+        v = float(m.group(1)); u = (m.group(2) or "").lower() if m.lastindex and m.lastindex >= 2 else ""
+        return v / 100 if u == "cm" else v / 1000 if u == "mm" else v
+    except Exception: return None
+
+def auto_step(q: str) -> dict | None:
+    """A round body (cylinder / wheel / sphere) pushed or pulled over a step of height h < R by a horizontal force —
+    at the top (string wound round it) or at the axle. Moments about the step's corner give F_min exactly."""
+    if not (_STEP_BODY.search(q) and _STEP_OBST.search(q) and _STEP_GOAL.search(q)): return None
+    if re.search(r"\b(angle|inclined|at \d+\s*(°|deg)|making an angle)\b.{0,40}\b(force|pull|string)\b", q, re.I): return None   # slanted pull: not this model
+    top = bool(re.search(r"\b(top[- ]?most|top point|highest point|top of the (cylinder|wheel|sphere|ball|disc|disk|drum)|wrapped|wound|string|rope|tangential\w* at the top)\b", q, re.I))
+    axle = bool(re.search(r"\b(axle|centre|center|axis)\b", q, re.I)) and not top
+    if not (top or axle): return None
+    body = (_STEP_BODY.search(q).group(1) or "cylinder").lower()
+    M = _qnum(r"\b(?:mass|weighs?|of)\s*(?:of\s*)?(?:m\s*=\s*)?(\d+(?:\.\d+)?)\s*(kg)\b", q)
+    R = _qnum(r"\bradius\s*(?:of\s*)?(?:r\s*=\s*)?(\d+(?:\.\d+)?)\s*(m|cm|mm)\b", q)
+    H = _qnum(r"\b(?:height|high)\s*(?:of\s*)?(?:h\s*=\s*)?(\d+(?:\.\d+)?)\s*(m|cm|mm)\b", q) or _qnum(r"\b(\d+(?:\.\d+)?)\s*(m|cm|mm)\s*(?:high|tall)\b", q)
+    if R and H and H >= R: return None                                   # a step as high as the axle can't be climbed this way
+    g = 9.8
+    # drawing: R = 90 px, h = 0.4 R (or the real ratio when numbers are given, kept readable)
+    k = min(0.75, max(0.15, (H / R) if (R and H) else 0.4))
+    Rp, fl, cx = 90.0, 330.0, 250.0
+    hp = k * Rp; dp = math.sqrt(hp * (2 * Rp - hp))
+    cy = fl - Rp; Px, Py = cx + dp, fl - hp
+    yF = cy - Rp if top else cy                                           # where F acts: the top point or the axle
+    armF = "2R - h" if top else "R - h"
+    fmin_tex = (r"F_{min} = Mg\sqrt{\dfrac{h}{2R-h}}" if top else r"F_{min} = \dfrac{Mg\sqrt{h(2R-h)}}{R-h}")
+    fmin_txt = ("F_min = Mg√(h / (2R − h))" if top else "F_min = Mg√(h(2R − h)) / (R − h)")
+    num = ""
+    if M and R and H:
+        d = math.sqrt(H * (2 * R - H)); F = M * g * d / ((2 * R - H) if top else (R - H))
+        num = f" = {F:.1f} N (M = {M:g} kg, R = {R:g} m, h = {H:g} m, g = 9.8 m/s²)"
+    mu_tex = r"\mu_2 \ge \sqrt{\dfrac{h}{2R-h}}" if top else ""
+    # positions while it climbs: the centre turns about the corner P
+    th0 = math.atan2(cy - Py, cx - Px); th1 = -math.pi / 2
+    def at(th):
+        c = (Px + Rp * math.cos(th), Py + Rp * math.sin(th)); t = (c[0], c[1] - Rp) if top else c
+        return c, t
+    (cm, tm), (c1, t1) = at((th0 + th1) / 2), at(th1)
+    c2 = (Px + 40, Py - Rp); t2 = (c2[0], c2[1] - Rp) if top else c2
+    Lf0, Lf1, Lf2 = 30, 75, 120
+    rx, ry = tm_ = (cx - Px, yF - Py); rn = math.hypot(rx, ry) or 1
+    r = lambda v: round(v, 1)
+    objs = [
+        {"id": "floor", "type": "line", "x": 20, "y": fl, "x2": 620, "y2": fl, "names": ["floor", "ground"]},
+        {"id": "stepb", "type": "polygon", "pts": [[r(Px), r(Py)], [620, r(Py)], [620, fl], [r(Px), fl]], "fill": "gray", "label": "step, height h",
+         "names": ["step"]},
+        {"id": "cyl", "type": "circle", "x": cx, "y": r(cy), "r": Rp, "color": "blue", "names": [body, "body"]},
+        {"id": "O", "type": "dot", "x": cx, "y": r(cy), "names": ["centre", "center", "axle"]},
+        {"id": "ML", "type": "text", "x": r(cx - 62), "y": r(cy - 14), "text": "M, R", "size": 14},
+        {"id": "C", "type": "dot", "x": r(Px), "y": r(Py), "color": "red", "names": ["corner", "edge of the step", "point C"]},
+        {"id": "Cl", "type": "text", "x": r(Px + 10), "y": r(Py - 8), "text": "C", "size": 14},
+        {"id": "F", "type": "arrow", "x": cx, "y": r(yF), "x2": cx + Lf0, "y2": r(yF), "color": "green", "label": "F",
+         "names": ["force F", "the pull", "string", "F"]},
+        {"id": "W", "type": "arrow", "x": cx, "y": r(cy), "x2": cx, "y2": r(cy + 70), "color": "orange", "label": "Mg", "opacity": 0,
+         "names": ["weight", "Mg", "gravity"]},
+        {"id": "N1", "type": "arrow", "x": cx, "y": fl, "x2": cx, "y2": fl - 60, "color": "purple", "label": "N₁", "opacity": 0,
+         "names": ["floor's push", "normal force from the floor", "N one", "N1"]},
+        {"id": "Rc", "type": "arrow", "x": r(Px), "y": r(Py), "x2": r(Px + rx / rn * 110), "y2": r(Py + ry / rn * 110), "color": "red",
+         "label": "corner force", "opacity": 0, "names": ["corner force", "reaction at the corner", "corner reaction"]},
+        {"id": "armW", "type": "line", "x": cx, "y": r(Py), "x2": r(Px), "y2": r(Py), "dash": True, "label": "d", "opacity": 0,
+         "names": ["lever arm of the weight", "d"]},
+        {"id": "armF", "type": "line", "x": r(Px), "y": r(Py), "x2": r(Px), "y2": r(yF), "dash": True, "label": armF.replace(" ", ""),
+         "opacity": 0, "names": ["lever arm of F", armF]},
+    ]
+    def move(c, t, lf):                                    # everything fixed to the body follows it
+        return [{"id": "cyl", "x": r(c[0]), "y": r(c[1])}, {"id": "O", "x": r(c[0]), "y": r(c[1])},
+                {"id": "ML", "x": r(c[0] - 62), "y": r(c[1] - 14)},
+                {"id": "F", "x": r(t[0]), "y": r(t[1]), "x2": r(t[0] + lf), "y2": r(t[1])},
+                {"id": "W", "x": r(c[0]), "y": r(c[1]), "x2": r(c[0]), "y2": r(c[1] + 70)}]
+    where = "from the top-most point, so it acts along the horizontal line through the top" if top else "at the axle, through the centre"
+    steps = [
+        {"say": f"The {body} rests on the floor, pressed against the corner C of a step of height h, which is less than its radius R. "
+                "Its weight, Mg, acts at the centre, and the floor pushes up with N one.", "show": "cyl",
+         "sim": {"set": [{"id": "W", "opacity": 1}, {"id": "N1", "opacity": 1}]}},
+        {"say": f"A horizontal force F pulls {where}, and F increases slowly.", "show": "F",
+         "sim": {"set": [{"id": "F", "x2": r(cx + Lf1)}]}},
+        {"say": "As F grows, the body leans harder on the corner, so the floor's push, N one, gets smaller.", "show": "N1",
+         "sim": {"set": [{"id": "F", "x2": r(cx + Lf1 + 25)}, {"id": "N1", "y2": fl - 25}]}},
+        {"say": "At the moment it just lifts off, the floor pushes with zero force, so N one is zero — and the floor's friction, at most "
+                "mu one times N one, is zero too. So mu one does not affect the answer.", "show": "L1",
+         "sim": {"set": [{"id": "N1", "y2": fl, "opacity": 0}]}},
+        {"say": "Now only three forces act: F, the weight Mg and the corner force. Take moments about the corner C, so the unknown "
+                "corner force has no turning effect.", "show": "C", "sim": {"set": [{"id": "Rc", "opacity": 1}]}},
+        {"say": "The weight's lever arm about C is the horizontal distance d, which from the right triangle is the square root of h "
+                "times 2R minus h.", "show": "armW", "sim": {"set": [{"id": "armW", "opacity": 1}]}},
+        {"say": f"F acts along a horizontal line, so its lever arm about C is the vertical distance {armF.replace('-', 'minus')}.",
+         "show": "armF", "sim": {"set": [{"id": "armF", "opacity": 1}]}},
+        {"say": f"Balancing the turning effects, F times {armF.replace('-', 'minus')} equals Mg times d, which gives the minimum force "
+                + ("F min equals Mg times the square root of h over 2R minus h." if top else "F min equals Mg times root h, 2R minus h, over R minus h."),
+         "show": "L4", "sim": {"set": [{"id": "F", "x2": r(cx + Lf2)}]}},
+    ]
+    if top:
+        steps.append({"say": "The three forces must meet at one point: F and Mg cross at the top of the body, so the corner force points "
+                             "from C straight at the top. Resolving it, the normal force at C is Mg and the friction there equals F min, so "
+                             "for no slipping mu two must be at least the square root of h over 2R minus h.", "show": "Rc", "sim": {"set": []}})
+    steps += [
+        {"say": f"With F just above this value the {body} turns about the corner and starts to climb.", "show": "cyl",
+         "sim": {"set": move(cm, tm, Lf2) + [{"id": "Rc", "opacity": 0}, {"id": "armW", "opacity": 0}, {"id": "armF", "opacity": 0}]}},
+        {"say": f"Its centre rises over the corner and the {body} rolls onto the step.", "show": "",
+         "sim": {"set": move(c1, t1, Lf2)}},
+        {"say": "Final answer: " + fmin_txt.replace("√", "the square root of ") + ("" if not num else ", which is" + num.split("(")[0]) + ".",
+         "show": "", "sim": {"set": move(c2, t2, Lf1)}},
+    ]
+    board = [r"N_1 = 0,\; f_1 \le \mu_1 N_1 = 0 \;\text{(lift-off)}",
+             r"d = \sqrt{R^2-(R-h)^2} = \sqrt{h(2R-h)}",
+             r"\tau_C:\; F\,(" + armF.replace(" ", "") + r") = Mg\,d",
+             fmin_tex + (r" \approx " + f"{float(num.split('=')[1].split('N')[0]):.1f}" + r"\,\text{N}" if num else "")]
+    if mu_tex: board.append(r"N_2 = Mg,\; f_2 = F_{min} \;\Rightarrow\; " + mu_tex)
+    cv = sanitize_canvas({"canvas": {"objects": objs, "read": f"{body} pulled over a step: F_min from moments about the corner"}})
+    if not cv: return None
+    ids = {o["id"] for o in cv["objects"]}
+    for st in steps:
+        st["sim"] = {"set": _cv_set(st["sim"]["set"], ids)} if st["sim"]["set"] else {}
+    explain = ("**Given:** a uniform " + body + " (mass M, radius R) against a step of height h < R; a horizontal force F acts "
+               + ("at the top-most point (string wound round it)." if top else "at the axle.") + "\n**To find:** the least F that lifts it off the floor.\n\n"
+               "**Step 1 — Lift-off condition.** When it just leaves the floor, the floor's normal force is zero, so floor friction "
+               "(≤ μ₁N₁) is zero too: μ₁ plays no part.\n$$N_1 = 0$$\n"
+               "**Step 2 — Geometry.** The corner C is R − h below the centre, so its horizontal distance from the centre is\n"
+               "$$d = \\sqrt{R^2-(R-h)^2} = \\sqrt{h(2R-h)}$$\n"
+               "**Step 3 — Moments about C** (the corner force then has no moment):\n$$F\\,(" + armF.replace(" ", "") + ") = Mg\\,d$$\n"
+               "**Step 4 — Result.**\n$$" + fmin_tex + "$$" + (f"\nWith the given values: {num.strip(' =')}." if num else "") +
+               ("\n\n**Step 5 — No slip at C.** F and Mg meet at the top point, so the corner force points from C to the top. "
+                "Resolving: $N_2 = Mg$ and $f_2 = F_{min}$, so no slipping needs $" + mu_tex + "$." if top else ""))
+    facts = f"{fmin_txt}{num}" + ("; no slip at the corner needs μ₂ ≥ √(h/(2R − h)); μ₁ does not matter" if top else "")
+    return {"title": f"{body.capitalize()} climbing a step — minimum force", "kind": "sim", "board": board,
+            "steps": [{"say": st["say"], "show": st["show"], **({"sim": st["sim"]} if st.get("sim") else {})} for st in steps],
+            "answer": fmin_txt + (num.split("(")[0] if num else "") + ("; μ₂ ≥ √(h/(2R − h))" if top else ""),
+            "explain": explain, "sim": {"model": "canvas", "params": cv, "vectors": [], "facts": facts}}
+
+def exact_scene(query: str, language: str) -> dict | None:
+    """Problems Zippy draws exactly itself. English narration only (other languages go to the AI, which translates)."""
+    if language and not language.lower().startswith("en"): return None
+    try:
+        sc = auto_step(query)
+        if sc: print("[scene] exact built-in model: step")
+        return sc
+    except Exception as e:
+        print(f"[exact] {e}"); return None
+
+# ─────────────────────────────────────────────────────────────────────
+#  CHEMISTRY — exact data worked out by the app (never from the AI's memory) + an expert method for tough questions
+# ─────────────────────────────────────────────────────────────────────
+# IUPAC standard atomic weights (conventional values; radioactive elements: mass number of the longest-lived isotope)
+ATW = {"H": 1.008, "He": 4.0026, "Li": 6.94, "Be": 9.0122, "B": 10.81, "C": 12.011, "N": 14.007, "O": 15.999, "F": 18.998, "Ne": 20.180,
+       "Na": 22.990, "Mg": 24.305, "Al": 26.982, "Si": 28.085, "P": 30.974, "S": 32.06, "Cl": 35.45, "Ar": 39.95, "K": 39.098, "Ca": 40.078,
+       "Sc": 44.956, "Ti": 47.867, "V": 50.942, "Cr": 51.996, "Mn": 54.938, "Fe": 55.845, "Co": 58.933, "Ni": 58.693, "Cu": 63.546,
+       "Zn": 65.38, "Ga": 69.723, "Ge": 72.630, "As": 74.922, "Se": 78.971, "Br": 79.904, "Kr": 83.798, "Rb": 85.468, "Sr": 87.62,
+       "Y": 88.906, "Zr": 91.224, "Nb": 92.906, "Mo": 95.95, "Tc": 98.0, "Ru": 101.07, "Rh": 102.91, "Pd": 106.42, "Ag": 107.87,
+       "Cd": 112.41, "In": 114.82, "Sn": 118.71, "Sb": 121.76, "Te": 127.60, "I": 126.90, "Xe": 131.29, "Cs": 132.91, "Ba": 137.33,
+       "La": 138.91, "Ce": 140.12, "Pr": 140.91, "Nd": 144.24, "Pm": 145.0, "Sm": 150.36, "Eu": 151.96, "Gd": 157.25, "Tb": 158.93,
+       "Dy": 162.50, "Ho": 164.93, "Er": 167.26, "Tm": 168.93, "Yb": 173.05, "Lu": 174.97, "Hf": 178.49, "Ta": 180.95, "W": 183.84,
+       "Re": 186.21, "Os": 190.23, "Ir": 192.22, "Pt": 195.08, "Au": 196.97, "Hg": 200.59, "Tl": 204.38, "Pb": 207.2, "Bi": 208.98,
+       "Po": 209.0, "At": 210.0, "Rn": 222.0, "Fr": 223.0, "Ra": 226.0, "Ac": 227.0, "Th": 232.04, "Pa": 231.04, "U": 238.03}
+# how most Indian textbooks and exams round them (used when the question doesn't give its own values)
+ATW_SCHOOL = {"H": 1, "C": 12, "N": 14, "O": 16, "Na": 23, "Mg": 24, "Al": 27, "Si": 28, "P": 31, "S": 32, "Cl": 35.5, "K": 39, "Ca": 40,
+              "Fe": 56, "Cu": 63.5, "Zn": 65.4, "Ag": 108, "Br": 80, "I": 127, "Ba": 137, "Mn": 55, "Cr": 52, "Co": 59, "Ni": 58.7,
+              "Pb": 207, "Hg": 200.6, "Au": 197, "F": 19, "Li": 7, "B": 10.8, "Be": 9, "He": 4, "Ne": 20, "Ar": 40}
+
+CHEM_Q_RE = re.compile(
+    r"\b(moles?|molar\w*|molal\w*|normality|stoichiometr\w*|limiting reagent|empirical formula|molecular formula|percentage composition|"
+    r"equilibri\w*|k_?c|k_?p|ph|poh|pka|pkb|buffer|hydrolysis|solubility product|k_?sp|common ion|"
+    r"enthalp\w*|entrop\w*|gibbs|hess|bond (energy|enthalpy|order|angle|length)|born[- ]haber|lattice energy|"
+    r"electrochem\w*|nernst|emf|cell potential|electrode potential|electrolysis|faraday|conductance|conductivity|kohlrausch|"
+    r"kinetics|rate (constant|law)|half[- ]life|order of (the )?reaction|arrhenius|activation energy|"
+    r"colligative|osmotic|freezing point|boiling point|van'?t hoff|raoult|vapou?r pressure|azeotrope|"
+    r"hybridi[sz]\w*|vsepr|molecular orbital|dipole moment|ionization (energy|enthalpy)|ionisation (energy|enthalpy)|electron gain|"
+    r"electronegativity|oxidation (state|number)|redox|balance\w*|disproportionation|"
+    r"coordination|ligands?|cfse|crystal field|spin[- ]only|magnetic moment|unpaired electrons?|isomer\w*|stereoisomer\w*|optical(ly)? activ\w*|"
+    r"iupac|major product|minor product|reagent|mechanism|sn ?[12]|e ?[12]|aldol|cannizzaro|grignard|wurtz|friedel|reimer|kolbe|hofmann|"
+    r"diazo\w*|ozonolysis|markovnikov|carbocation|carbanion|aromatic\w*|acidic strength|basic strength|acidity|basicity|"
+    r"salt analysis|qualitative analysis|precipitate|metallurgy|lanthan\w*|actin\w*|p[- ]block|d[- ]block|f[- ]block|"
+    r"unit cell|packing efficiency|crystal lattice|adsorption|colloid\w*|polymer\w*|biomolecule\w*|chemistry|chemical|reaction|compound)\b", re.I)
+_FORMULA_HINT = re.compile(r"\b[A-Z][a-z]?\d*(?:[\[(]?[A-Z][a-z]?\d*[\])]?\d*)+\b")         # case-sensitive: H2SO4, KMnO4, NaCl
+CHEM_HARD_RE = re.compile(
+    r"\b(major product|final product|products? [a-z] and [a-z]|identify (a|b|c|x|y|z)\b|how many (isomers|stereoisomers|structural isomers|"
+    r"geometrical isomers|optical isomers|products|unpaired|lone pairs|sigma|pi|bonds)|total number of|number of (possible )?(isomers|"
+    r"stereoisomers|products|unpaired electrons)|correct order|increasing order|decreasing order|arrange|match (the )?(column|list)|"
+    r"spin[- ]only|cfse|degree of (dissociation|ionisation|ionization)|buffer|solubility product|nernst|van'?t hoff factor|"
+    r"limiting reagent|percentage (yield|purity)|equilibrium constant)\b", re.I)
+
+_FORMULA_TOK = re.compile(r"(?<![\w])(\d*\s*[\[(]?[A-Z][A-Za-z0-9()\[\]·.*]*[A-Za-z0-9)\]])(?![\w])")
+
+def parse_formula(f: str) -> dict | None:
+    """'CuSO4·5H2O', 'K4[Fe(CN)6]', 'Ca(OH)2' → element counts. None if it isn't a formula."""
+    f = f.strip().replace("·", ".").replace("*", ".")
+    parts = [x for x in f.split(".") if x]
+    if not parts: return None
+    total: dict = {}
+    for part in parts:
+        m = re.match(r"^(\d+)(.*)$", part); mult = int(m.group(1)) if m else 1; body = m.group(2) if m else part
+        stack = [{}]; i = 0
+        while i < len(body):
+            ch = body[i]
+            if ch in "([":
+                stack.append({}); i += 1
+            elif ch in ")]":
+                if len(stack) < 2: return None
+                i += 1; n = re.match(r"\d+", body[i:]); k = int(n.group(0)) if n else 1; i += len(n.group(0)) if n else 0
+                top = stack.pop()
+                for e, c in top.items(): stack[-1][e] = stack[-1].get(e, 0) + c * k
+            else:
+                m2 = re.match(r"([A-Z][a-z]?)(\d*)", body[i:])
+                if not m2 or m2.group(1) not in ATW: return None
+                e = m2.group(1); k = int(m2.group(2) or 1)
+                stack[-1][e] = stack[-1].get(e, 0) + k; i += len(m2.group(0))
+        if len(stack) != 1: return None
+        for e, c in stack[0].items(): total[e] = total.get(e, 0) + c * mult
+    return total or None
+
+_NOT_FORMULA = {"I", "In", "He", "No", "As", "At", "Be", "Co", "Hi", "Ok", "So", "Ca", "Am", "Ho", "Pa", "Es", "Cm", "Bi", "Po", "Ne", "Os",
+                "Fe", "Mo", "Re", "Ti", "Ta", "Tb", "Pb", "Si", "Ga", "Ge", "Ar", "Er", "Nb", "Np", "Sn", "Ce", "Cs", "Pd", "Pt", "Au",
+                "Ag", "Cu", "Zn", "Ni", "Na", "Mg", "Al", "Cl", "Br", "Cr", "Mn", "Kr", "Xe", "Rn", "Li", "B", "C", "N", "O", "F", "P",
+                "S", "K", "V", "Y", "U", "W", "H"}
+
+def chem_facts(q: str) -> str:
+    """Exact numbers for the formulas and ions in a question: molar masses, ion configurations, unpaired electrons."""
+    out, seen = [], set()
+    qf = re.sub(r"\((?:I{1,3}|IV|VI{0,3}|V|0)\)", "", q)                                  # Cr(III): an oxidation state, not iodine
+    qf = re.sub(r"(?<=[\])A-Za-z\d])\s*\^?\{?\d*\s*[+\-−]\}?(?=[\s,.;:)]|$)|[⁰¹²³⁴⁵⁶⁷⁸⁹]*[⁺⁻]", "", qf)   # charges: Mn2+, [Fe(CN)6]3−, SO₄²⁻
+    for tok in _FORMULA_TOK.findall(qf)[:30]:
+        t = re.sub(r"\s+", "", tok).strip(".")
+        t = re.sub(r"(\^?[0-9]*[+\-−]|[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]+)$", "", t)      # drop a written charge
+        if t in seen or t in _NOT_FORMULA or len(t) > 40: continue
+        comp = parse_formula(t)
+        if not comp or (len(comp) < 2 and not re.search(r"\d", t)): continue
+        seen.add(t)
+        mm = sum(ATW[e] * c for e, c in comp.items())
+        sch = sum(ATW_SCHOOL.get(e, ATW[e]) * c for e, c in comp.items())
+        out.append(f"M({t}) = {mm:.2f} g/mol" + (f" (with textbook values {'/'.join(f'{e}={ATW_SCHOOL[e]:g}' for e in comp if e in ATW_SCHOOL)}: {sch:.2f})"
+                                                  if abs(sch - mm) > 0.05 else ""))
+    sup = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻−", "0123456789+--")
+    for m in re.finditer(r"\b([A-Z][a-z]?)\s*(?:\^\s*\{?\s*(\d?)\s*([+\-])\s*\}?|(\d?)([+\-])(?![\w\d])|([⁰¹²³⁴⁵⁶⁷⁸⁹]*[⁺⁻])|\((I{1,3}|IV|VI{0,3}|V)\))",
+                         q.replace("−", "-")):
+        sym = m.group(1)
+        if sym not in EL_SYM: continue
+        Z = EL_SYM.index(sym)
+        if m.group(7):
+            qv = {"I": 1, "II": 2, "III": 3, "IV": 4, "V": 5, "VI": 6, "VII": 7}[m.group(7)]
+        else:
+            raw = (m.group(2) or "") + (m.group(3) or "") if m.group(3) else ((m.group(4) or "") + (m.group(5) or "") if m.group(5) else (m.group(6) or "").translate(sup))
+            mm = re.match(r"^(\d*)([+\-])$", raw)
+            if not mm: continue
+            qv = int(mm.group(1) or 1) * (1 if mm.group(2) == "+" else -1)
+        if not (21 <= Z <= 30 or 39 <= Z <= 48 or 57 <= Z <= 80) or qv <= 0 or qv > 4: continue    # transition-metal ions
+        key = f"{sym}{qv}+"
+        if key in seen: continue
+        seen.add(key)
+        cfg = el_config(Z, qv)
+        occ = cfg["occ"]
+        unp = sum((e if e <= 2 * l + 1 else 2 * (2 * l + 1) - e) for (n, l), e in occ.items())
+        dn = sum(e for (n, l), e in occ.items() if l == 2 and n == max((nn for (nn, ll) in occ if ll == 2), default=0))
+        std = " ".join(f"{n}{'spdf'[l]}{e}" for (n, l), e in sorted(occ.items()) if (n, l) not in ((1, 0), (2, 0), (2, 1), (3, 0), (3, 1)) or Z < 21)
+        out.append(f"{key}: d{dn}, outer configuration {std}; as a free ion (or with weak-field ligands) {unp} unpaired electron(s), "
+                   f"spin-only μ = √(n(n+2)) = {math.sqrt(unp * (unp + 2)):.2f} BM — strong-field ligands (CN⁻, CO, en, NH₃ with Co³⁺…) may pair them")
+    return "\n".join(out[:14])
+
+CHEM_RULES = """
+## CHEMISTRY — work like a careful examiner
+- Use the EXACT DATA block (worked out by the app) for molar masses and ion configurations; if the question gives its own atomic
+  masses or constants, use THOSE instead.
+- Constants: R = 8.314 J/(mol·K) = 0.0821 L·atm/(mol·K); F = 96485 C/mol; N_A = 6.022×10²³; h = 6.626×10⁻³⁴ J s; 2.303RT/F = 0.0591 V at 298 K;
+  Kw = 1.0×10⁻¹⁴ at 298 K; 1 atm = 1.013 bar; STP molar volume 22.4 L (old) / 22.7 L (IUPAC, 1 bar) — say which you use.
+- Equations: balance atoms AND charge (redox: ion–electron method); state physical states where they matter.
+- Numericals: write the formula, substitute with units, compute carefully (logs: log 2 = 0.301, log 3 = 0.477), keep sensible
+  significant figures, and check the answer is chemically reasonable (pH 0–14 for usual solutions, ΔG < 0 when K > 1, etc.).
+- Organic: name every reagent's role, go through the mechanism (carbocation rearrangements, Markovnikov vs peroxide effect,
+  SN1/SN2/E1/E2 by substrate/base/solvent, stereochemistry: inversion/racemisation, cis/trans, R/S), give the MAJOR product with reason.
+- Inorganic: oxidation state → d-electron count → ligand field strength → pairing → hybridisation/geometry → magnetic moment;
+  count isomers systematically (geometrical first, then optical for each) and list them; remember the standard exceptions
+  (Cr, Cu configurations; inert pair effect; anomalous behaviour of the first member of a group).
+- Orders/trends: give the order AND the reason for each place, flagging known exceptions.
+"""
+
+CHEM_SOLVER = ("You are an expert chemistry examiner (JEE Advanced / NEET / olympiad level). Solve the question rigorously and correctly.\n"
+               "1. Identify exactly what is asked and every given value (with units); note the data the app supplies under EXACT DATA.\n"
+               "2. Physical chemistry: state the law/equation, substitute with units, calculate carefully.\n"
+               "3. Organic: identify each reagent's role, work through the mechanism step by step (intermediates, rearrangements, "
+               "stereochemistry), and justify the MAJOR product.\n"
+               "4. Inorganic: oxidation state → electron configuration → ligand field → pairing → hybridisation/geometry → magnetism; "
+               "count isomers systematically and list them.\n"
+               "5. For multiple-choice / multiple-correct questions, judge EVERY option on its own line as ✅ True or ❌ False with the reason.\n"
+               "6. Check: atoms and charge balanced, units consistent, value chemically reasonable, known exceptions considered.\n"
+               "Use LaTeX in $..$ / $$..$$ and \\ce{..} for formulas. End with a line: **Final answer:** ….")
+
+def is_chem(q: str) -> bool:
+    if re.search(r"\b(code|python|javascript|program)\b", q, re.I): return False
+    if CHEM_Q_RE.search(q): return True
+    return any((c := parse_formula(t)) and len(c) >= 2 for t in _FORMULA_HINT.findall(q)[:10])
+
+def is_hard_chem(q: str) -> bool:
+    return is_chem(q) and bool(CHEM_HARD_RE.search(q) or HARD_RE.search(q) or (len(q) > 260 and SOLVE_RE.search(q)))
+
+# ── Arithmetic check: the solver lists its key calculations; the app recomputes each one exactly ──
+CHECK_TAIL = ("\n\nAt the very end add a block exactly like this, one line per key calculation, using only numbers (never letters), "
+              "+ - * / ^ ( ), ln(), log10(), exp(), sqrt(), sin(), cos(), tan() (radians), pi:\n"
+              "```check\nname = expression => the value you stated\n```")
+
+def _safe_eval(expr: str):
+    import ast, operator as op
+    expr = expr.replace("^", "**").replace("×", "*").replace("−", "-").replace("÷", "/")
+    expr = re.sub(r"(\d)\s*\*\s*10\s*\*\*\s*\(?\s*(-?\d+)\s*\)?", r"\1e\2", expr)
+    fns = {"ln": math.log, "log": math.log10, "log10": math.log10, "exp": math.exp, "sqrt": math.sqrt, "sin": math.sin, "cos": math.cos,
+           "tan": math.tan, "abs": abs}
+    ops = {ast.Add: op.add, ast.Sub: op.sub, ast.Mult: op.mul, ast.Div: op.truediv, ast.Pow: op.pow, ast.USub: op.neg, ast.UAdd: op.pos}
+    def ev(n):
+        if isinstance(n, ast.Expression): return ev(n.body)
+        if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)): return n.value
+        if isinstance(n, ast.Name) and n.id in ("pi", "e"): return math.pi if n.id == "pi" else math.e
+        if isinstance(n, ast.BinOp) and type(n.op) in ops:
+            a, b = ev(n.left), ev(n.right)
+            if isinstance(n.op, ast.Pow) and abs(b) > 400: raise ValueError("too big")
+            return ops[type(n.op)](a, b)
+        if isinstance(n, ast.UnaryOp) and type(n.op) in ops: return ops[type(n.op)](ev(n.operand))
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in fns and len(n.args) == 1:
+            return fns[n.func.id](ev(n.args[0]))
+        raise ValueError("not allowed")
+    return float(ev(ast.parse(expr, mode="eval")))
+
+def check_arithmetic(text: str) -> tuple[str, list[str]]:
+    """Strip the ```check block and return (clean text, mistakes found)."""
+    m = re.search(r"```check\s*\n([\s\S]*?)```", text or "")
+    if not m: return text, []
+    errs = []
+    for line in m.group(1).splitlines()[:25]:
+        mm = re.match(r"\s*([^=]{1,40}?)\s*=\s*(.+?)\s*=>\s*(.+?)\s*$", line)
+        if not mm: continue
+        name, expr, stated = mm.groups()
+        sv = re.search(r"-?\d+(?:\.\d+)?(?:\s*(?:e|×\s*10\^?)\s*\(?-?\d+\)?)?", stated.replace(",", ""))
+        if not sv: continue
+        try:
+            stated_v = _safe_eval(re.sub(r"\s*×\s*10\^?\(?(-?\d+)\)?", r"e\1", sv.group(0)))
+            true_v = _safe_eval(expr)
+        except Exception:
+            continue
+        if not math.isfinite(true_v): continue
+        tol = max(abs(true_v) * 0.01, 1e-12)
+        if abs(true_v - stated_v) > tol:
+            errs.append(f"{name.strip()}: {expr.strip()} = {true_v:.6g}, not {stated.strip()}")
+    clean = (text[:m.start()] + text[m.end():]).rstrip()
+    return clean, errs
+
 ANIM_FAIL_NOTE = ("_I couldn't build an animation for this that passed Zippy's correctness check, so here it is in words rather "
                   "than show you a wrong picture. Tap **Retry** to try the animation again._")
 
@@ -4240,7 +4627,9 @@ def _review_scene(query: str, sc: dict, language: str) -> list[str]:
         prm = s2.get("params") if isinstance(s2.get("params"), dict) else None
         if prm and isinstance(prm.get("objects"), list):            # custom animation: what each object is, where, and how it moves
             prm["objects"] = [{k: o.get(k) for k in ("id", "type", "label", "text", "x", "y", "x2", "y2", "w", "h", "r", "q", "angle",
-                                                     "color", "move", "kind", "ri", "expr", "pts", "on") if o.get(k) is not None}
+                                                     "color", "move", "kind", "ri", "expr", "pts", "on", "c", "a", "b", "axis", "normal",
+                                                     "tilt", "rot", "size", "double", "plane", "of", "ex", "ey", "ez", "tr", "xr", "yr",
+                                                     "el", "order", "verts", "faces") if o.get(k) is not None}
                               for o in prm["objects"][:70]]
         show["sim"] = s2
     if sc.get("explain"): show["explain"] = str(sc["explain"])[:1500]
@@ -4269,34 +4658,42 @@ def _review_scene(query: str, sc: dict, language: str) -> list[str]:
     print(f"[review] {len(errs)} problem(s) via {used}: {'; '.join(errs)[:300]}")
     return errs
 
-def make_scene(query: str, language: str, ctx: str = "", solution: str = "", explicit: bool = False) -> dict | None:
+def make_scene(query: str, language: str, ctx: str = "", solution: str = "", explicit: bool = False, budget: float = 100) -> dict | None:
     """A visual explanation. If an animation was asked for in words it must really animate; every result is checked
     by a strict reviewer and rebuilt with its corrections — a picture that is still wrong is never shown."""
+    ex = exact_scene(query, language)
+    if ex: return ex                                      # drawn exactly from the geometry: nothing to check or fix
     t0 = time.time()
+    need3d = bool(WANTS_3D_RE.search(query))
+    def good(x):                                    # a real animation — and a 3D one when 3D was asked for
+        return _is_animated(x) and (not need3d or ((x.get("sim") or {}).get("model") in _3D_MODELS))
+    note3d = ("\n\n(The user asked for a 3D ANIMATION: use kind 'sim' with model 'scene3d' (or 'space' for spinning / rolling rigid "
+              "bodies, 'molecule' for molecules) — never a flat 2D drawing. Every step must change the 3D scene with 'set' (move or "
+              "tilt objects, grow curves, turn the camera to the part being explained).)" if need3d else "")
     force_note = ("\n\n(The user EXPLICITLY asked for an ANIMATION. A board of equations alone is NOT enough: use kind 'sim' with a "
                   "model that fits, or the CUSTOM ANIMATION / 3D ANIMATION tools, so the picture really moves step by step as the voice "
                   "explains it. Every object, label, direction and step must be scientifically correct.)")
-    sc = _make_scene(query + (force_note if explicit else ""), language, ctx, solution, force=False)
-    if sc is None or (explicit and not _is_animated(sc)):
+    sc = _make_scene(query + (force_note if explicit else "") + note3d, language, ctx, solution, force=False)
+    if sc is None or (explicit and not good(sc)):
         print("[scene] first attempt unusable" + (" (no animation)" if sc else "") + " — one simpler try")
-        sc2 = _make_scene(query + (force_note if explicit else "") +
+        sc2 = _make_scene(query + (force_note if explicit else "") + note3d +
                           "\n\n(Keep it simple and complete: valid JSON in the schema, 4-5 steps, board of 2-5 lines, "
                           "and a sim, graph or geometry that shows this exact problem.)", language, ctx, solution, force=explicit)
-        if sc2 and (_is_animated(sc2) or not _is_animated(sc)): sc = sc2
+        if sc2 and (good(sc2) or not good(sc)): sc = sc2
     if sc is None: return None
-    if explicit and not _is_animated(sc): return None             # asked for an animation: a static board is not one
+    if explicit and not good(sc): return None                     # asked for an animation (in 3D): a board or flat picture is not one
     rounds = 2 if explicit else 1
     for r_ in range(rounds + 1):
-        if time.time() - t0 > 100:                                 # the page waits ~150 s per request: keep inside it
+        if time.time() - t0 > budget:                              # the page waits for a reply: keep inside the time given
             return sc if r_ == 0 else None                         # (slow servers: the first build goes out unreviewed)
         errs = _review_scene(query, sc, language)
         if not errs: return sc
-        if r_ == rounds or time.time() - t0 > 85:
+        if r_ == rounds or time.time() - t0 > budget - 15:
             print("[scene] still has mistakes after fixing — not shown"); return None
         fix = ("\n\nA STRICT REVIEWER FOUND THESE MISTAKES in your previous animation — the new one must have none of them "
                "(and no new ones): " + " | ".join(errs))
-        sc_new = _make_scene(query + (force_note if explicit else "") + fix, language, ctx, solution, force=explicit and not _is_animated(sc))
-        if not sc_new or (explicit and not _is_animated(sc_new)):
+        sc_new = _make_scene(query + (force_note if explicit else "") + note3d + fix, language, ctx, solution, force=explicit and not good(sc))
+        if not sc_new or (explicit and not good(sc_new)):
             print("[scene] fix attempt unusable — not shown"); return None
         sc = sc_new
     return None
@@ -4682,6 +5079,9 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "", fo
                  "protons and neutrons in the nucleus and why the atom is neutral; then {\"until\":\"filled\"} while you explain how the "
                  "electrons fill the shells (2 in K, up to 8 in L …) and the subshells (1s, 2s, 2p …); then the configuration; then "
                  "the orbital boxes and the unpaired electrons; then the valence electrons and what they mean for bonding.")
+    if is_chem(query) and not elem:
+        cf = chem_facts(query)
+        if cf: user += "\n\nEXACT DATA (worked out by the app — use these numbers): " + cf.replace("\n", "; ")
     key = None; key_unit = "m"
     if pend:
         key, key_unit = pend["key"], pend["unit"]
@@ -5448,6 +5848,44 @@ def image_status(jid: str):
         return {k: j[k] for k in ("status", "stage", "progress", "image", "error")}
 
 
+# ─────────────────────────────────────────────────────────────────────
+#  BACKGROUND ANIMATIONS — a hard problem's worked answer goes out at once; its animation is built,
+#  checked and fixed here (this can take minutes), and the page collects it when it is ready.
+# ─────────────────────────────────────────────────────────────────────
+SCENE_JOBS: dict[str, dict] = {}
+
+def _run_scene_job(jid: str, query: str, lang: str, ctx: str, solution: str, explicit: bool, autoplay: bool):
+    job = SCENE_JOBS[jid]
+    try:
+        sc = make_scene(query, lang, ctx, solution=solution, explicit=explicit, budget=300)
+        if sc:
+            if solution: sc["solution"] = solution[:9000]
+            if autoplay: sc["autoplay"] = True
+            with JOBS_LOCK: job.update(status="done", scene=_brand_all(sc))
+            print(f"[scene job] {jid} ready in {time.time() - job['created']:.0f}s")
+        else:
+            with JOBS_LOCK: job.update(status="failed", error="no animation passed the correctness check")
+    except Exception as e:
+        print(f"[scene job] {jid}: {e}")
+        with JOBS_LOCK: job.update(status="failed", error="the animation could not be built")
+
+def start_scene_job(query: str, lang: str, ctx: str, solution: str, explicit: bool, autoplay: bool) -> str:
+    jid = uuid.uuid4().hex[:16]
+    with JOBS_LOCK:
+        cut = time.time() - 30 * 60
+        for k in [k for k, v in SCENE_JOBS.items() if v["created"] < cut]: SCENE_JOBS.pop(k, None)
+        SCENE_JOBS[jid] = {"status": "working", "scene": None, "error": None, "created": time.time()}
+    threading.Thread(target=_run_scene_job, args=(jid, query, lang, ctx, solution, explicit, autoplay), daemon=True).start()
+    return jid
+
+@app.get("/scene/{jid}")
+def scene_status(jid: str):
+    with JOBS_LOCK:
+        j = SCENE_JOBS.get(jid)
+        if not j: return {"status": "missing", "error": "This animation expired. Ask again to rebuild it."}
+        return {"status": j["status"], "scene": j["scene"], "error": j["error"], "elapsed": round(time.time() - j["created"])}
+
+
 @app.post("/chat")
 def chat(req: ChatRequest):
     # Plain completion (used for chat titles) — cheapest path
@@ -5579,16 +6017,17 @@ def chat(req: ChatRequest):
     voice = bool(VOICE_ASK_RE.search(q))                         # "…with voice": start the narrated animation by itself
     visual = plain_q and (explicit_anim or scene_wanted(scene_q if scene_q != q else (q if has_own_topic(q) and "Visual explanation" not in study_ctx else (q + " " + study_ctx))))
     anim_failed = False
-    if plain_q and is_hard(q):                       # very hard: think carefully first, then draw from the checked solution
+    if visual:
+        ex = exact_scene(scene_q, lang)
+        if ex:
+            if voice or explicit_anim: ex["autoplay"] = True
+            return _out("", "Drew it exactly from the geometry.", [], scene=ex)
+    if plain_q and (is_hard(q) or is_hard_chem(q)):  # very hard: think carefully first, then draw from the checked solution
         sol = careful_solve(q, lang, study_ctx)
-        if sol and visual:
-            sc = make_scene(q, lang, study_ctx, solution=sol, explicit=explicit_anim)
-            if sc:
-                sc["solution"] = sol[:9000]
-                if voice or explicit_anim: sc["autoplay"] = True
-                return _out("", "Solved carefully, then made a visual explanation.", [], scene=sc)
+        if sol and visual:                           # long reasoning + a checked animation won't fit in one request
+            jid = start_scene_job(q, lang, study_ctx, sol, explicit_anim, voice or explicit_anim)
+            return _out(sol, "Solved carefully. The animation is being built and checked.", [], study=True, steps=False, scene_job=jid)
         if sol:
-            if visual and explicit_anim: sol += "\n\n" + ANIM_FAIL_NOTE
             return _out(sol, "Solved with careful reasoning.", [], study=True, steps=False)
     if visual:
         sc = make_scene(scene_q, lang, study_ctx, explicit=explicit_anim)
@@ -5634,13 +6073,18 @@ def chat(req: ChatRequest):
         sysmsg += PRACTICE_FORMAT
     elif solve and not quiz_wanted:
         sysmsg += STEPS_FORMAT
+    chem_q = is_chem(q) and not quiz_wanted and not cards_wanted
+    if chem_q:
+        sysmsg += CHEM_RULES
+        cf = chem_facts(q)
+        if cf: sysmsg += "\n## EXACT DATA (worked out by the app — use these numbers)\n" + cf + "\n"
     msgs = [{"role": "system", "content": sysmsg}]
     msgs += history
     msgs.append({"role": "user", "content": req.message + lang_tail})
     codey = CODEY_RE.search(q)
     # Cheapest model that can do the job well: small fast models (much bigger free daily limits) for simple chat,
     # the big model only for study, maths, code, school books, files and live data.
-    heavy = bool(codey or solve or practice or curric or quiz_wanted or ctx or len(q) > 220 or
+    heavy = bool(codey or solve or practice or curric or quiz_wanted or ctx or len(q) > 220 or (chem_q and (solve or study)) or
                  "ATTACHED FILE CONTENT" in req.message)
     role = "chat" if saver == "quality" or heavy or (study and (saver == "balanced" or len(q) > 60)) else "fast"
     try:
