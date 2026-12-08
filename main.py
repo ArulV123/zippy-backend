@@ -22,6 +22,9 @@ OPTIONAL free keys (Render → Environment). Each may have extras: NAME_1 … NA
     Without it the public demo key is used, which only allows a few requests every 10 minutes.
 
 Render start command:  uvicorn main:app --host 0.0.0.0 --port $PORT
+
+Endpoints used by the app: /chat, /tts, /ocr, /image, /mindmap, /flowchart, /timetable, /podcast (notes → a two-host script
+that the page reads with the male and the female voice).
 """
 
 from fastapi import FastAPI, Response, HTTPException, Request
@@ -1121,7 +1124,8 @@ def make_system(ctx: str = "", study: bool = False, curric: bool = False, rules:
                 q: str = "") -> str:
     """Short on purpose: every character here is sent with every request."""
     base = (f"Today: {today_str()}, {now_str()}. You are Zippy, an AI assistant made by Arul Vethathiri (Class 11 student).\n"
-            "The Zippy app can search the web, see photos, generate images and make interactive quizzes/flashcards — "
+            "The Zippy app can search the web, see photos, generate images, make interactive quizzes/flashcards, animate "
+            "concepts, and turn notes into a two-voice podcast — "
             "never say you can't do these.\n"
             "Style: friendly and direct; answer exactly what was asked; key number/fact first; simple questions in 1-3 "
             "sentences; news as bullets; no filler (\"Certainly\", \"Great question\", \"As an AI\").\n"
@@ -1967,8 +1971,8 @@ IDENTITY = {
     "who built you":     "Built by Arul Vethathiri. 👨‍💻",
     "what is your name": "I'm Zippy! 😊",
     "what can you do": ("I can chat, code, do maths, write, search the web for live news, prices and weather, "
-                        "look at your photos and read handwriting, generate images for free, and make "
-                        "interactive quizzes. 💬"),
+                        "look at your photos and read handwriting, generate images for free, make "
+                        "interactive quizzes, animate concepts, and turn your notes into a two-voice podcast. 💬"),
     "are you an ai":     "Yes — Zippy AI, made by Arul Vethathiri. 🤖",
     "are you human":     "Nope, I'm Zippy — an AI, but a capable one! 😄",
 }
@@ -2306,7 +2310,19 @@ TEACH_RE = re.compile(r'\b(explain|how|why|what is|what are|understand|teach|mea
 NOT_MATH_RE = re.compile(r'\b(heart|cell|flower|plant|leaf|eye|ear|brain|kidney|lungs?|digestive|neuron|circuit diagram|map of|'
                          r'poem|story|essay|letter|history|war|code|program|python|javascript|html|image of|photo)\b', re.I)
 
+ANIM_ASK_RE = re.compile(r'\b(animat\w*|simulat\w*|visuali[sz]\w*|motion graphics?)\b', re.I)
+ANIM_NOT_RE = re.compile(r'\b(code|coding|program|python|javascript|html|css|script|react|app|website|story|poem|essay|letter|gif|meme|'
+                         r'image of|photo|picture of|logo|video editing|after effects|blender|css animation)\b', re.I)
+
+def wants_animation(q: str) -> bool:
+    """The user asked in words for an animation / simulation / visualisation of something (not code, not a picture)."""
+    return bool(ANIM_ASK_RE.search(q)) and not ANIM_NOT_RE.search(q)
+
 def scene_wanted(q: str) -> bool:
+    if wants_animation(q): return True                                 # asked for an animation: always make one (a custom one if no model fits)
+    if auto_element(q) and (TEACH_RE.search(q) or VIS_ASK_RE.search(q) or re.search(
+            r"\b(structure|configuration|distribution|shells?|arrangement|electrons?|model|diagram|show|draw|valenc\w*|orbitals?)\b", q, re.I)):
+        return True                                                    # the atom of an element: its exact shells and configuration
     if NOT_MATH_RE.search(re.sub(r"\b(unit|daniell|galvanic|voltaic|electrochemical|electrolytic|fuel|dry|solar|concentration|primary|secondary|"
                                  r"leclanche|mercury|lead[- ]acid|photo ?electric|photovoltaic) cells?\b", " ", q, flags=re.I)): return False
     if re.search(r"\b(" + _ATOM_RE + "|" + _MO_RE + "|" + _WAVE_RE + r")\b", q, re.I) and (TEACH_RE.search(q) or VIS_ASK_RE.search(q) or SOLVE_RE.search(q) or
@@ -2374,10 +2390,11 @@ SIM_SPEC = {   # model: (parameters with safe ranges, ids you can point at, even
                     "r": (0.05, 30, 2), "eta": (0.0003, 50, 1.5)},
                    ["v1", "v2", "P1", "P2", "A1", "A2", "throat", "dh", "hole", "jet", "range", "h", "surface", "block", "sub",
                     "mg", "B", "ball", "W", "Fv", "vt", "v"], ["rest", "bottom", "land"], ["v", "v1", "v2", "mg", "B", "Fv", "W"]),
-    "atom":       ({"Z": (1, 3, 1), "ni": (2, 6, 3), "nf": (1, 5, 2)},
+    "atom":       ({"Z": (1, 118, 1), "ni": (2, 6, 3), "nf": (1, 5, 2), "q": (-4, 4, 0)},
                    ["nucleus", "electron", "photon", "spectrum", "line", "ladder", "jump", "n1", "n2", "n3", "n4", "atom", "setup", "count", "star",
-                    "predict", "sphere", "waves", "path", "time", "co", "co2", "ratio", "fail", "solid", "beam", "alpha", "atomA", "atomB"],
-                   ["combine", "through", "bounce", "crash", "absorb", "emit"], ["predict", "spectrum", "ladder", "waves"]),
+                    "predict", "sphere", "waves", "path", "time", "co", "co2", "ratio", "fail", "solid", "beam", "alpha", "atomA", "atomB",
+                    "shell1", "shell2", "shell3", "shell4", "shell5", "shell6", "shell7", "config", "core", "boxes", "valence", "block", "info", "order"],
+                   ["combine", "through", "bounce", "crash", "absorb", "emit", "filled"], ["predict", "spectrum", "ladder", "waves", "boxes", "order"]),
     "mo":         ({}, ["sigma1s", "sigma1s_star", "sigma2s", "sigma2s_star", "pi2p", "sigma2p", "pi2p_star", "sigma2p_star", "bo", "mag", "vbt",
                         "aoA", "aoB", "e"], ["filled"], ["shapes", "vbt", "ao"]),
     "wave":       ({"n": (1, 8, 3), "L": (0.05, 20, 1), "v": (1, 2000, 100), "lam": (100, 1200, 550), "d": (0.005, 5, 0.2), "D": (0.1, 10, 1),
@@ -2966,6 +2983,177 @@ def sanitize_space(sd: dict) -> dict | None:
     return out
 
 
+# ── ELEMENTS: every atom from hydrogen to oganesson, with its real electron arrangement (Aufbau + the known exceptions).
+#    The animation is built from these facts, never from the AI's memory, so shells and configurations are always right. ──
+EL_SYM = ["", "H", "He", "Li", "Be", "B", "C", "N", "O", "F", "Ne", "Na", "Mg", "Al", "Si", "P", "S", "Cl", "Ar", "K", "Ca",
+          "Sc", "Ti", "V", "Cr", "Mn", "Fe", "Co", "Ni", "Cu", "Zn", "Ga", "Ge", "As", "Se", "Br", "Kr", "Rb", "Sr", "Y", "Zr",
+          "Nb", "Mo", "Tc", "Ru", "Rh", "Pd", "Ag", "Cd", "In", "Sn", "Sb", "Te", "I", "Xe", "Cs", "Ba", "La", "Ce", "Pr", "Nd",
+          "Pm", "Sm", "Eu", "Gd", "Tb", "Dy", "Ho", "Er", "Tm", "Yb", "Lu", "Hf", "Ta", "W", "Re", "Os", "Ir", "Pt", "Au", "Hg",
+          "Tl", "Pb", "Bi", "Po", "At", "Rn", "Fr", "Ra", "Ac", "Th", "Pa", "U", "Np", "Pu", "Am", "Cm", "Bk", "Cf", "Es", "Fm",
+          "Md", "No", "Lr", "Rf", "Db", "Sg", "Bh", "Hs", "Mt", "Ds", "Rg", "Cn", "Nh", "Fl", "Mc", "Lv", "Ts", "Og"]
+EL_NAME = ["", "hydrogen", "helium", "lithium", "beryllium", "boron", "carbon", "nitrogen", "oxygen", "fluorine", "neon", "sodium",
+           "magnesium", "aluminium", "silicon", "phosphorus", "sulphur", "chlorine", "argon", "potassium", "calcium", "scandium",
+           "titanium", "vanadium", "chromium", "manganese", "iron", "cobalt", "nickel", "copper", "zinc", "gallium", "germanium",
+           "arsenic", "selenium", "bromine", "krypton", "rubidium", "strontium", "yttrium", "zirconium", "niobium", "molybdenum",
+           "technetium", "ruthenium", "rhodium", "palladium", "silver", "cadmium", "indium", "tin", "antimony", "tellurium", "iodine",
+           "xenon", "caesium", "barium", "lanthanum", "cerium", "praseodymium", "neodymium", "promethium", "samarium", "europium",
+           "gadolinium", "terbium", "dysprosium", "holmium", "erbium", "thulium", "ytterbium", "lutetium", "hafnium", "tantalum",
+           "tungsten", "rhenium", "osmium", "iridium", "platinum", "gold", "mercury", "thallium", "lead", "bismuth", "polonium",
+           "astatine", "radon", "francium", "radium", "actinium", "thorium", "protactinium", "uranium", "neptunium", "plutonium",
+           "americium", "curium", "berkelium", "californium", "einsteinium", "fermium", "mendelevium", "nobelium", "lawrencium",
+           "rutherfordium", "dubnium", "seaborgium", "bohrium", "hassium", "meitnerium", "darmstadtium", "roentgenium", "copernicium",
+           "nihonium", "flerovium", "moscovium", "livermorium", "tennessine", "oganesson"]
+EL_MASS = [0, 1, 4, 7, 9, 11, 12, 14, 16, 19, 20, 23, 24, 27, 28, 31, 32, 35, 40, 39, 40, 45, 48, 51, 52, 55, 56, 59, 58, 63, 64,
+           69, 74, 75, 80, 79, 84, 85, 88, 89, 90, 93, 98, 98, 102, 103, 106, 107, 114, 115, 120, 121, 130, 127, 132, 133, 138, 139,
+           140, 141, 142, 145, 152, 153, 158, 159, 164, 165, 166, 169, 174, 175, 180, 181, 184, 187, 192, 193, 195, 197, 202, 205,
+           208, 209, 209, 210, 222, 223, 226, 227, 232, 231, 238, 237, 244, 243, 247, 247, 251, 252, 257, 258, 259, 266, 267, 268,
+           269, 270, 269, 278, 281, 282, 285, 286, 289, 290, 293, 294, 294]          # mass number of the commonest / longest-lived isotope
+EL_ALIAS = {"aluminum": 13, "sulfur": 16, "cesium": 55, "wolfram": 74, "quicksilver": 80}
+AUFBAU = [(1, 0), (2, 0), (2, 1), (3, 0), (3, 1), (4, 0), (3, 2), (4, 1), (5, 0), (4, 2), (5, 1), (6, 0), (4, 3), (5, 2), (6, 1),
+          (7, 0), (5, 3), (6, 2), (7, 1)]
+# ground states that break the simple Aufbau order (half-filled / filled d and f are extra stable)
+EL_EXC = {24: {(4, 0): -1, (3, 2): 1}, 29: {(4, 0): -1, (3, 2): 1}, 41: {(5, 0): -1, (4, 2): 1}, 42: {(5, 0): -1, (4, 2): 1},
+          44: {(5, 0): -1, (4, 2): 1}, 45: {(5, 0): -1, (4, 2): 1}, 46: {(5, 0): -2, (4, 2): 2}, 47: {(5, 0): -1, (4, 2): 1},
+          57: {(4, 3): -1, (5, 2): 1}, 58: {(4, 3): -1, (5, 2): 1}, 64: {(4, 3): -1, (5, 2): 1}, 78: {(6, 0): -1, (5, 2): 1},
+          79: {(6, 0): -1, (5, 2): 1}, 89: {(5, 3): -1, (6, 2): 1}, 90: {(5, 3): -2, (6, 2): 2}, 91: {(5, 3): -1, (6, 2): 1},
+          92: {(5, 3): -1, (6, 2): 1}, 93: {(5, 3): -1, (6, 2): 1}, 96: {(5, 3): -1, (6, 2): 1}, 103: {(6, 2): -1, (7, 1): 1}}
+EL_WHY = {24: "half-filled 3d⁵ is extra stable", 29: "completely filled 3d¹⁰ is extra stable", 42: "half-filled 4d⁵ is extra stable",
+          46: "completely filled 4d¹⁰ is extra stable", 47: "completely filled 4d¹⁰ is extra stable", 79: "completely filled 5d¹⁰ is extra stable",
+          64: "half-filled 4f⁷ is extra stable", 78: "the 5d and 6s levels are very close"}
+_SUP = str.maketrans("0123456789+-", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻")
+_SUB_L = "spdf"
+NOBLE = [2, 10, 18, 36, 54, 86]
+
+def el_config(Z: int, q: int = 0) -> dict:
+    """Electron arrangement of element Z with charge q: subshells in filling order, shells, short form and facts."""
+    Z = max(1, min(118, int(Z))); occ = {}
+    left = Z
+    for nl in AUFBAU:
+        if left <= 0: break
+        cap = 2 * (2 * nl[1] + 1); k = min(cap, left); occ[nl] = k; left -= k
+    for nl, d in EL_EXC.get(Z, {}).items(): occ[nl] = occ.get(nl, 0) + d
+    occ = {k: v for k, v in occ.items() if v > 0}
+    last = [nl for nl in AUFBAU if nl in _neutral_aufbau(Z)][-1]          # the differentiating electron decides the block
+    q = max(-4, min(4, int(q or 0)))
+    if q > 0:                                    # cations lose the outermost electrons first (highest n, then highest l)
+        for _ in range(min(q, Z - 1 if Z > 1 else 1)):
+            nl = max(occ, key=lambda x: (x[0], x[1])); occ[nl] -= 1
+            if not occ[nl]: occ.pop(nl)
+    elif q < 0:                                  # anions take electrons in the normal filling order
+        add = -q
+        for nl in AUFBAU:
+            if add <= 0: break
+            cap = 2 * (2 * nl[1] + 1); room = cap - occ.get(nl, 0)
+            if room > 0: k = min(room, add); occ[nl] = occ.get(nl, 0) + k; add -= k
+    ne = sum(occ.values())
+    fill = [nl for nl in AUFBAU if nl in occ]                       # the order the electrons go in (for the animation)
+    std = sorted(occ, key=lambda x: (x[0], x[1]))                    # the order they are written in
+    fmt = lambda nl: f"{nl[0]}{_SUB_L[nl[1]]}{str(occ[nl]).translate(_SUP)}"
+    shells = [sum(v for (n, l), v in occ.items() if n == k) for k in range(1, 1 + max(n for n, _ in occ))] if occ else []
+    core = max([c for c in NOBLE if c < Z and c <= ne], default=0)
+    short = ""
+    if core and q == 0:
+        cocc = el_config(core)["occ"]
+        rest = [nl for nl in std if occ.get(nl, 0) != cocc.get(nl, 0) or nl not in cocc]
+        short = f"[{EL_SYM[core]}] " + " ".join(fmt(nl) for nl in rest)
+    P = max(n for n, _ in _neutral_aufbau(Z))                         # the period = the outermost shell of the neutral atom
+    blk = "spdf"[last[1]] if Z != 2 else "s"
+    if q: val = None
+    elif blk in "sp": val = occ.get((P, 0), 0) + occ.get((P, 1), 0)
+    elif blk == "d": val = occ.get((P, 0), 0) + occ.get((P - 1, 2), 0)
+    else: val = None
+    if q: group = None
+    elif Z in NOBLE: group = 18
+    elif blk == "s": group = occ.get((P, 0), 0)
+    elif blk == "p": group = 10 + occ.get((P, 0), 0) + occ.get((P, 1), 0)
+    elif blk == "d": group = occ.get((P, 0), 0) + occ.get((P - 1, 2), 0)
+    else: group = 3
+    valency = None
+    if blk in "sp" and val is not None and q == 0:
+        valency = 0 if group == 18 else (val if val <= 4 else 8 - val)
+    unp = sum(min(v, 2 * (2 * l + 1) - v) for (n, l), v in occ.items())
+    return {"Z": Z, "q": q, "ne": ne, "occ": occ, "fill": fill, "std": std, "full": " ".join(fmt(nl) for nl in std), "short": short,
+            "shells": shells, "valence": val, "valency": valency, "block": blk, "period": P, "outer": shells[-1] if shells else 0,
+            "group": group, "unpaired": unp, "exception": Z in EL_EXC and q == 0}
+
+def _neutral_aufbau(Z: int) -> dict:
+    occ, left = {}, Z
+    for nl in AUFBAU:
+        if left <= 0: break
+        k = min(2 * (2 * nl[1] + 1), left); occ[nl] = k; left -= k
+    return occ
+
+_EL_NAMES_RE = re.compile(r"\b(" + "|".join(sorted([n for n in EL_NAME if n] + list(EL_ALIAS), key=len, reverse=True)) + r")\b", re.I)
+_EL_NOT_AFTER = re.compile(r"^\s*(\(\s*i+v?\s*\)\s*)?(di|mono|tri|tetra|penta|per|sesqui)?(oxides?|chlorides?|bromides?|iodides?|fluorides?|sulphides?|sulfides?|"
+                           r"sulphates?|sulfates?|nitrates?|nitrides?|carbonates?|hydroxides?|hydrides?|acids?|compounds?|bonds?|dating|cycle|chains?|"
+                           r"steel|ores?|alloys?|atoms? (in|of) (a |the )?(molecule|compound)|footprint|fibre|fiber|nanotubes?|dioxide|monoxide|tetrachloride|"
+                           r"emissions?|lamp|poisoning|ring)\b", re.I)
+_EL_CTX = re.compile(r"\b(atoms?|atomic|electrons?|electronic|configurations?|shells?|orbits?|orbitals?|protons?|neutrons?|nucleus|"
+                     r"structure|bohr|valenc\w*|distribution|arrangement|element|ion|isotopes?|energy levels?|subshells?|aufbau|hund)\b", re.I)
+_EL_MOLECULE = re.compile(r"\b(molecules?|molecular|hybridi[sz]\w*|vsepr|lone pairs?|bond angles?|shape of|geometry of|lewis|dot structure of .+ (di|mono)?oxide|"
+                          r"reaction|mechanism|compound)\b", re.I)
+
+_EL_AMBIG = {"lead", "tin", "gold", "silver", "mercury", "iron", "copper", "neon", "argon"}
+
+def find_element(q: str) -> tuple | None:
+    """(Z, charge) when the question is about the atom of one element (carbon atom, electronic configuration of Fe, Na⁺ ion …)."""
+    t = q.translate(str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻−", "0123456789+--"))
+    m = re.search(r"\b(?:atomic number|z\s*=|element(?: number| no\.?)?)\s*(\d{1,3})\b", t, re.I)
+    if m and 1 <= int(m.group(1)) <= 118 and _EL_CTX.search(t): return int(m.group(1)), 0
+    # symbols and ions written the usual way: Fe2+, Cl-, Na+, "Fe atom", "configuration of Cu"
+    for m in re.finditer(r"(?<![A-Za-z])([A-Z][a-z]?)(?:\s*\^?\s*(\d)?\s*([+-]))?(?![a-z])", t):
+        sym, n, sg = m.group(1), m.group(2), m.group(3)
+        if sym not in EL_SYM or sym in ("I",) and not sg: continue
+        ctx = t[max(0, m.start() - 40): m.end() + 25]
+        if sg and re.search(r"\b(ion|configuration|electrons?|shells?|structure|distribution)\b", ctx, re.I):
+            return EL_SYM.index(sym), (int(n or 1)) * (1 if sg == "+" else -1)
+        if not sg and re.search(r"(configuration|structure|distribution|arrangement|shells?)\s+of\s+(an?\s+)?" + re.escape(sym) + r"\b|\b" + re.escape(sym) + r"\s+(atom|ion)\b", ctx):
+            return EL_SYM.index(sym), 0
+    if _EL_MOLECULE.search(t): return None
+    for m in _EL_NAMES_RE.finditer(t):
+        if _EL_NOT_AFTER.match(t[m.end():]): continue
+        if not _EL_CTX.search(t[max(0, m.start() - 60): m.end() + 60]): continue
+        nm = m.group(1).lower(); Z = EL_ALIAS.get(nm) or EL_NAME.index(nm)
+        if nm in _EL_AMBIG and not re.search(r"\b(of|for|in)\s+(an?\s+|the\s+)?" + nm + r"\b|\b" + nm + r"\s+(atoms?|ions?|element|\()", t, re.I): continue
+        ion = re.search(re.escape(m.group(1)) + r"\s*\(?\s*(\d)?\s*([+-])\s*\)?\s*ion", t, re.I)
+        return Z, ((int(ion.group(1) or 1)) * (1 if ion.group(2) == "+" else -1)) if ion else 0
+    return None
+
+def element_facts(Z: int, q: int = 0) -> str:
+    c = el_config(Z, q); nm = EL_NAME[Z].capitalize(); mass = EL_MASS[Z]
+    who = f"{nm} ({EL_SYM[Z]}{(str(abs(q)) if abs(q) > 1 else '') + ('+' if q > 0 else '-') if q else ''}{' ion' if q else ''})"
+    names = "KLMNOPQ"
+    sh = ", ".join(f"{names[i]} = {v}" for i, v in enumerate(c["shells"]))
+    boxes = []
+    for nl in c["std"]:
+        m_, e = 2 * nl[1] + 1, c["occ"][nl]
+        bx = ["↑↓" if e > m_ + i else ("↑" if e > i else "_") for i in range(m_)]
+        boxes.append(f"{nl[0]}{_SUB_L[nl[1]]} [{' '.join(bx)}]")
+    out = [f"{who}: atomic number Z = {Z}, so {Z} protons; mass number {mass} (commonest isotope), so {mass - Z} neutrons; {c['ne']} electrons",
+           f"electrons per shell (Bohr–Bury): {sh} → ({', '.join(map(str, c['shells']))})",
+           f"electronic configuration: {c['full']}" + (f" = {c['short']}" if c["short"] else ""),
+           "filling order (Aufbau): " + " → ".join(f"{n}{_SUB_L[l]}" for n, l in c["fill"]),
+           "orbital box diagram (Pauli: at most 2 per box with opposite spins; Hund: fill singly first): " + "; ".join(boxes),
+           f"{c['unpaired']} unpaired electron{'s' if c['unpaired'] != 1 else ''}"]
+    if c["valence"] is not None: out.append(f"valence electrons: {c['valence']}" + (f", valency {c['valency']}" if c["valency"] is not None else ""))
+    elif q: out.append(f"the ion has {c['outer']} electrons in its outermost shell" + (" — a stable noble-gas arrangement" if c["ne"] in NOBLE else ""))
+    if q == 0: out.append(f"{c['block']}-block, period {c['period']}" + (f", group {c['group']}" if c["group"] else ""))
+    if c["exception"]: out.append(f"EXCEPTION to the Aufbau order: {EL_WHY.get(Z, 'its real ground state is measured to be this')}")
+    return "; ".join(out)
+
+def auto_element(q: str) -> dict | None:
+    """The atom of a named element: built exactly (shells, configuration, orbital boxes) — the AI only writes the words."""
+    if re.search(r"\b(spectr\w*|balmer|lyman|paschen|emission|absorption|rutherford|gold foil|alpha[- ]particle|thomson|plum pudding|dalton|"
+                 r"collapse|why (do|does) (the )?electrons? not fall|energy levels? of hydrogen|radioactiv\w*|decay|fission|fusion|half[- ]life)\b", q, re.I):
+        return None
+    f = find_element(q)
+    if not f: return None
+    Z, ch = f
+    if Z == 1 and ch == 0 and re.search(r"\bbohr\b", q, re.I) and not re.search(r"\b(configuration|shells?|structure|distribution)\b", q, re.I): return None
+    c = el_config(Z, ch)
+    sim = {"model": "atom", "params": {"mode": "element", "Z": Z, "q": ch}, "vectors": ["boxes"]}
+    return {"sim": sim, "facts": element_facts(Z, ch), "cfg": c}
+
 _ATOM_RE = (r"dalton|thomson|plum pudding|rutherford|gold foil|alpha[- ]particle scattering|α[- ]particle|bohr|atomic models?|models? of (the )?atoms?|"
             r"structure of (the )?atom|hydrogen spectrum|spectral lines?|line spectrum|emission spectrum|absorption spectrum|balmer|lyman|paschen|"
             r"energy levels? of hydrogen|why (do|does) (the )?electrons? not fall|stability of (the )?atom")
@@ -2979,6 +3167,9 @@ def _sim_strings(model: str, prm: dict, sd: dict, query: str) -> None:
     pp = (sd.get("params") or {}) if isinstance(sd, dict) else {}
     said = " ".join(str(x) for x in (pp.get("mode"), sd.get("mode") if isinstance(sd, dict) else "", pp.get("molecule"), query) if x)
     if model == "atom":
+        el = auto_element(query)
+        if el:                                                             # the atom of a named element: always its real arrangement
+            prm.update(mode="element", Z=el["sim"]["params"]["Z"], q=el["sim"]["params"]["q"]); return
         prm["mode"] = next((k for k, w in (("collapse", r"collapse|spiral|stabil|radiat|fall into"), ("rutherford", r"rutherford|gold|alpha|α|scatter|nucle"),
                                           ("thomson", r"thomson|plum|pudding"), ("dalton", r"dalton|indivisible"), ("bohr", r"bohr|level|spectr|orbit|balmer|lyman|paschen|jump"))
                            if re.search(w, str(pp.get("mode") or (sd.get("mode") if isinstance(sd, dict) else "") or ""), re.I)), None) or \
@@ -2988,6 +3179,7 @@ def _sim_strings(model: str, prm: dict, sd: dict, query: str) -> None:
         if re.search(r"\blyman\b", query, re.I): prm["nf"] = 1
         elif re.search(r"\bpaschen\b", query, re.I): prm["nf"] = 3
         prm["ni"] = max(prm.get("ni", 3), prm.get("nf", 2) + 1)
+        if prm["mode"] == "bohr": prm["Z"] = max(1, min(3, round(prm.get("Z", 1))))       # Bohr's model only works for one-electron atoms
     elif model == "mo":
         raw = str(pp.get("molecule") or (sd.get("molecule") if isinstance(sd, dict) else "") or "").translate(str.maketrans("₂⁺⁻−", "2+--")).replace(" ", "")
         m = re.match(r"^(H|He|Li|Be|B|C|N|O|F|Ne)2(\^?\d?[+-])?$", raw)
@@ -3076,6 +3268,14 @@ def _cv_obj(o: dict, i: int, ids: set) -> dict | None:
         pts = [_cvpt(p_) for p_ in o["pts"][:80] if isinstance(p_, (list, tuple)) and len(p_) >= 2]
         out["pts"] = [p_ for p_ in pts if p_]
     if isinstance(o.get("shells"), list): out["shells"] = [int(_num(x, 0, 32, 0)) for x in o["shells"][:7]]
+    if t == "atom":                                           # an element's atom always gets its REAL shells, whatever was written
+        sm = re.match(r"^([A-Z][a-z]?)\s*(\d?)\s*([+-])?$", str(o.get("text") or "").strip().translate(str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻−", "0123456789+--")))
+        z_ = int(_num(o.get("Z"), 1, 118, 0) or 0)
+        if sm and sm.group(1) in EL_SYM:
+            q_ = (int(sm.group(2) or 1) * (1 if sm.group(3) == "+" else -1)) if sm.group(3) else 0
+            out["shells"] = el_config(EL_SYM.index(sm.group(1)), q_)["shells"]
+        elif z_:
+            out["shells"] = el_config(z_)["shells"]; out.setdefault("text", EL_SYM[z_])
     for k in ("xr", "yr"):
         if isinstance(o.get(k), list) and len(o[k]) == 2:
             a, b = _num(o[k][0], -1e6, 1e6), _num(o[k][1], -1e6, 1e6)
@@ -3305,7 +3505,8 @@ _SEC_RE = {
     "ganim": r"\b(graph|plot|curve|function|slope|gradient|rate|derivative|differentiat\w*|integra\w*|maxim\w*|minim\w*|tangent|"
              r"increasing|decreasing|concav\w*|roots?|zeros? of|equation|kinetics|titration|versus|against time|[xvat][-–]t)\b",
 }
-_SEC_RE["chem"] = r"\b(" + _ATOM_RE + "|" + _MO_RE + r")\b|" + _SEC_RE["chem"]
+_SEC_RE["chem"] = (r"\b(" + _ATOM_RE + "|" + _MO_RE + r"|electronic configurations?|electron configurations?|electron(ic)? distribution|"
+                   r"valence electrons?|atomic structure|atomic number|aufbau|hund'?s rule|pauli)\b|") + _SEC_RE["chem"]
 _SEC_RE["sim"] = r"\b(" + _WAVE_RE + r")\b|" + _SEC_RE["sim"]
 _SEC_RE["canvas"] = r"\b(" + _CV_SEC + r")\b"
 _SEC_RE["scene3d"] = r"\b(" + _S3_SEC + r")\b"
@@ -3317,11 +3518,16 @@ def _scene_manual(system: str, topic: str) -> str:
     for j, (k, i) in enumerate(idx):
         parts[k] = system[i: idx[j + 1][1] if j + 1 < len(idx) else len(system)]
     want = {k for k, rx in _SEC_RE.items() if re.search(rx, topic, re.I)}
+    if auto_element(topic): want.add("chem")                          # the atom of an element is drawn by the chemistry models
     if "space" in want and not re.search(r"\b(top|cone|axle|3d|precess\w*|gyroscope|angular momentum|rolling without slipping|jee ?adv\w*)\b", topic, re.I):
         want.discard("space")
     sims = want & {"sim", "system", "space", "chem", "fluid", "thermo"}
     if sims: want |= {"sim", "plots"}                                  # the basic sim rules every model relies on
     else: want.add("ganim")                                            # plain maths: the animated graph tools
+    if wants_animation(topic) and not (want & {"sim", "system", "space", "chem", "fluid", "thermo", "canvas", "scene3d"}) \
+            and not re.search(r"\b(graph|plot|function|equation|derivative|integra\w*|slope|parabola|y\s*=|f\(x\))\b", topic, re.I):
+        want.add("canvas")                                             # asked for an animation and no model fits: design one
+        if re.search(r"\b(3d|three[- ]dimension\w*|solid|in space|rotate|spin\w*|cross[- ]section)\b", topic, re.I): want.add("scene3d")
     if "space" in want: want.add("system")
     if "canvas" in want and re.search(r"\b(pendulum|projectile|inclined? plane|lens(es)?|mirrors?|standing waves?|double[- ]slit|photoelectric|"
                                       r"vsepr|benzene|bohr|rutherford|molecular orbitals?|mechanism)\b", topic, re.I):
@@ -3768,6 +3974,39 @@ def annotate_motion(sim: dict, query: str) -> None:
     if facts: sim["facts"] = "; ".join(facts)
     if tgt and marks: sim["key"] = fmt(marks[0]["x"])
 
+_EX_HEAD = re.compile(r"\s*(\*\*\s*(?:Given|To find|Find|Step\s*\d+[^*]{0,80}|Final answer|Answer|Result|Therefore|Note)\s*[:—–-]?\s*\*\*|"
+                      r"(?<![\w*])(?:Given|To find|Step\s*\d+\s*[—–-][^:.\n]{0,60}|Answer|Final answer)\s*:)", re.I)
+
+def tidy_explain(ex: str) -> str:
+    """A written solution that came back as one long paragraph: one line per part (Given, To find, each Step, Answer),
+    and a step's main formula on its own display line, so it never reads as a wall of text."""
+    t = re.sub(r"\$(-?\d[\d.,]*)\$", r"\1", str(ex or "").replace("\r", "")).strip()       # "$0.77$" is just a number
+    t = _EX_HEAD.sub(lambda m: "\n\n" + m.group(1).strip(), t).strip()
+    out = []
+    for para in re.split(r"\n\s*\n", t):
+        p = para.strip()
+        if not p: continue
+        hm = re.match(r"^(\*\*[^*]+\*\*|(?:Given|To find|Step\s*\d+[^:]{0,60}|Answer|Final answer)\s*:)\s*(.*)$", p, re.S | re.I)
+        if hm and re.match(r"^\*?\*?\s*Step", hm.group(1), re.I):
+            head, body = hm.group(1), hm.group(2).strip()
+            if not head.startswith("**"): head = "**" + head.rstrip() + "**"
+            # the longest inline formula with '=' in it becomes a display line
+            ms = [m for m in re.finditer(r"(?<!\$)\$([^$\n]{3,})\$(?!\$)", body) if "=" in m.group(1) or "\\" in m.group(1)]
+            if ms:
+                m = max(ms, key=lambda m: len(m.group(1)))
+                before, after, f = body[:m.start()].rstrip(" :,—–-"), body[m.end():].strip(), m.group(1).strip()
+                um = re.match(r"^([A-Za-zµΩ°/²³⁻¹^\-0-9·]{1,8})\s*(?:[.,;](?=\s|$)|$)\s*", after)      # "… ≈ 0.77$ m/s." → the unit joins the formula
+                if um and not re.fullmatch(r"(so|and|or|the|then|i\.?e|as|is|to|we|it)", um.group(1), re.I):
+                    f += "\\ \\text{" + um.group(1) + "}"; after = after[um.end():].strip()
+                after = after.lstrip(" .,")
+                body = (before + "\n\n" if before else "") + "$$" + f + "$$" + ("\n\n" + after if after else "")
+            out.append(head + "\n\n" + body if body else head)
+        elif hm and not hm.group(1).startswith("**"):
+            out.append("**" + hm.group(1).strip() + "** " + hm.group(2).strip())
+        else:
+            out.append(p)
+    return "\n\n".join(out)
+
 def make_scene(query: str, language: str, ctx: str = "", solution: str = "") -> dict | None:
     """A visual explanation; if the first attempt can't be used, one simpler attempt before giving up."""
     sc = _make_scene(query, language, ctx, solution)
@@ -3958,8 +4197,13 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
               "Δx squeezes while the momentum spread Δp widens (and back), Δx·Δp = ħ/2 shown live; parts wave, dx, pdist, dp, "
               "product; events narrow, wide. Be exact: an electron has no definite path; Δx·Δp ≥ ħ/2 (= h/4π); the cloud is |ψ|²; "
               "the Bohr radius is only the MOST PROBABLE distance for 1s, not an orbit.\n"
+              "THE ATOM OF ANY ELEMENT (carbon atom, structure of sodium, electronic configuration of Fe, shells of Cl⁻, Cu²⁺ …): model "
+              "'atom', params {mode: element, Z: atomic number, q: charge of an ion}. The page builds the REAL arrangement from the periodic "
+              "table — protons and neutrons, every electron on the right shell (K 2, L 8 …), the configuration with the Aufbau exceptions "
+              "(Cr, Cu …), the orbital boxes by Pauli and Hund — so never use 'bohr' or a one-electron picture for an atom with more than one "
+              "electron. Event 'filled'; parts nucleus, shell1…shell7, electron, order, config, core, boxes, valence, block.\n"
               "MODELS OF THE ATOM — Dalton, Thomson, Rutherford, Bohr and why each failed: model 'atom', params {mode: dalton|thomson|"
-              "rutherford|collapse|bohr, Z (1 H, 2 He⁺, 3 Li²⁺), ni, nf}. dalton: solid indivisible spheres combining in whole-number "
+              "rutherford|collapse|bohr, Z (1 H, 2 He⁺, 3 Li²⁺ — Bohr's model is ONLY for one-electron atoms), ni, nf}. dalton: solid indivisible spheres combining in whole-number "
               "ratios (C + O → CO, CO₂; event 'combine'); thomson: plum pudding, α particles all pass almost straight (event 'through'); "
               "rutherford: the gold-foil experiment simulated with the real Coulomb force — most α particles fly straight through empty "
               "space, a few are turned, about one bounces back (event 'bounce' stops on it); layer 'predict' overlays Thomson's straight-"
@@ -4049,8 +4293,10 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
               "you say them. 5-8 steps for a problem.\n"
               "CUSTOM ANIMATION — when NO model above fits the concept (circuits, electric and magnetic fields, induction, motors, "
               "transformers, nuclear decay and fission, semiconductors, equilibrium, electrochemical cells, electrolysis, unit cells, "
-              "periodic trends, gas laws and kinetic theory, bonding, phase changes, optics of prisms, acids and bases…): FIRST think "
-              "through the physics or chemistry and what picture would make it obvious, THEN design it with kind 'sim' and model "
+              "periodic trends, gas laws and kinetic theory, bonding, phase changes, optics of prisms, acids and bases, biology processes, "
+              "machines, anything else the user wants animated…): FIRST think through the science and write down for yourself the exact "
+              "facts the picture must show (counts, charges, directions, order of events, which way things move and why) — check each "
+              "against the textbook — THEN design it with kind 'sim' and model "
               "'canvas': {\"model\":\"canvas\",\"canvas\":{\"objects\":[…],\"read\":\"one-line summary\"}}. The frame is 640 wide × 400 "
               "high, x right, y DOWN; keep everything inside 20..620 × 40..370 and leave room for labels; no two objects on top of each "
               "other unless meant. Each object: {\"id\":\"short_id\",\"type\":…,\"names\":[\"words the voice will use for it\"],…}. Types: "
@@ -4075,7 +4321,8 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
               "(x,y) and (x2,y2) so a circuit is a closed loop of these plus wires, meter{x,y,text:'A'|'V'|'G'}, magnet{x,y,w,h,angle}, "
               "charge{x,y,q (+ or − number),r}, field{charges:[ids]} (the page TRACES the real electric/magnetic field lines from those "
               "charges and magnets), electron/proton/neutron/dot{x,y} or moving {n:copies,move:{along:[[x,y]…],speed}} (e.g. electrons "
-              "drifting round a circuit — speed < 0 reverses), nucleus{x,y,Z,N}, atom{x,y,r,shells:[2,8,1],text:'Na',spin}, "
+              "drifting round a circuit — speed < 0 reverses), nucleus{x,y,Z,N}, atom{x,y,r,text:'Na' (its symbol, or 'Cl-' for an ion — "
+              "the page puts the correct number of electrons on every shell itself),spin}, "
               "lattice{x,y,size,kind:sc|bcc|fcc}, beaker{x,y,w,h,level 0–1,fill}, particles{x,y,w,h,n,speed,temp,split,open} (a gas: "
               "particles really move; raise temp and they speed up; split:true with open later = diffusion), wave{x,y,x2,amp,wl,speed}, "
               "photon{x,y,x2,y2,wl nm}, spring{x,y,x2,y2}, graph{x,y,w,h,expr in x,xr:[a,b],yr:[a,b],xl,yl,at:x of a moving dot}. Colours: "
@@ -4114,8 +4361,9 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
               "substituted, then the result. The last step states the final answer to exactly what was asked, with units. "
               "The animation, board, steps and answer all show the same problem. Also give \"explain\": a short written "
               "step-by-step solution shown under the video for students who want to read it (markdown, maths in $..$): "
-              "**Given:** …, **To find:** …, then **Step 1 — <what we do>:** a plain sentence of why, then the formula and the "
-              "numbers put in; **Step 2 — …** and so on for every stage (e.g. while the force acts / after it is removed), and "
+              "**Given:** … (own line), **To find:** … (own line), then **Step 1 — <what we do>** on its own line, a plain sentence of "
+              "why, then the formula with the numbers put in as a display line $$…$$; **Step 2 — …** and so on for every stage — put a "
+              "blank line (\\n\\n) between every part, never one long paragraph (e.g. while the force acts / after it is removed), and "
               "**Answer:** …. Simple words, one idea per step.\n"
               "Rules: kind 'graph' for functions/equations/calculus/coordinates (include only \"graph\"); 'geometry' for "
               "shapes, angles, triangles, circles, heights and distances (include only \"geometry\", coordinates must match "
@@ -4135,6 +4383,20 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
     # when the simulator can work the problem exactly, the explanation must agree with it
     pend = auto_pendulum(query) or auto_wedge(query) or auto_stack(query) or auto_train(query)
     pre = None if pend else auto_motion(query)
+    elem = None if pend else auto_element(query)
+    if elem:
+        user += ("\n\nEXACT FACTS about this atom, worked out by the app from the periodic table (your board, steps, explain and answer "
+                 "MUST use exactly these — never other shell numbers, never another configuration, never a hydrogen-like single "
+                 "electron): " + elem["facts"] + ". THE PICTURE is already built — use kind 'sim' with model 'atom', params {\"mode\":"
+                 "\"element\"}: the nucleus (protons and neutrons), the shells K, L, M… drawn as rings with every electron on its own "
+                 "shell, and beside it the configuration and the orbital box diagram. The electrons are added ONE BY ONE in the Aufbau "
+                 "order and each one also drops into its orbital box (Pauli: two per box with opposite spins; Hund: one in each box "
+                 "first) — event 'filled' when all are placed; after that they orbit. Parts for 'show': nucleus, shell1 (K), shell2 (L), "
+                 "shell3 (M), shell4 (N)…, electron (the newest electron), order (the filling order), config, core (the noble-gas "
+                 "short form), boxes (orbital diagram), valence, block. Layers ('vectors'): boxes, order. Teach in this order: "
+                 "protons and neutrons in the nucleus and why the atom is neutral; then {\"until\":\"filled\"} while you explain how the "
+                 "electrons fill the shells (2 in K, up to 8 in L …) and the subshells (1s, 2s, 2p …); then the configuration; then "
+                 "the orbital boxes and the unpaired electrons; then the valence electrons and what they mean for bonding.")
     key = None; key_unit = "m"
     if pend:
         key, key_unit = pend["key"], pend["unit"]
@@ -4290,6 +4552,12 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
         sim["facts"] = pend["facts"]; sim["key"] = pend["key"]
         sim["autocalc"] = [{"f": "g_{eff}", "q": "geff", "u": "m/s²"}, {"f": "\\theta_{eq}", "q": "theta_eq", "u": "°"},
                            {"f": "T = 2\\pi\\sqrt{L/g_{eff}}", "q": "period", "u": "s"}]
+    if sim and sim.get("model") in ("atom", "mo", "wave", "quantum") and not elem and not re.search(
+            r"\b(" + _ATOM_RE + "|" + _MO_RE + "|" + _WAVE_RE + r"|atoms?|atomic|electrons?|orbitals?|quantum|uncertaint\w*|photons?|light|waves?|spectr\w*)\b",
+            f"{query} {ctx[-300:]}", re.I):
+        print(f"[scene] the AI drew a '{sim['model']}' model for a question that is not about it — dropped"); sim = None
+    if elem:                                             # the atom of an element: the exact arrangement, whatever the AI drew
+        sim = json.loads(json.dumps(elem["sim"])); kind = "sim"; sim["facts"] = elem["facts"]
     if not sim and kind in ("sim", "board"):            # a single body moving with a speed-dependent force / friction: build it exactly
         sysd = auto_motion(query)
         if sysd: sim = {"model": "system", "system": sysd, "vectors": sysd["vectors"]}; kind = "sim"
@@ -4403,7 +4671,7 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
            "answer": str(d.get("answer") or "").strip()[:200]}
     ex = d.get("explain")
     if isinstance(ex, list): ex = "\n".join(str(x) for x in ex)
-    if isinstance(ex, str) and ex.strip(): out["explain"] = ex.strip()[:4000]
+    if isinstance(ex, str) and ex.strip(): out["explain"] = tidy_explain(ex)[:4000]
     g = d.get("graph") if kind == "graph" else None
     if isinstance(g, dict):
         def rng(v, dflt):
@@ -4619,10 +4887,16 @@ def parse_flow(text: str) -> dict | None:
     if out.get("lanes") and not any(n.get("lane") for n in out["nodes"]): out.pop("lanes")
     return out if len(out["nodes"]) >= 2 else None
 
-def make_flow(query: str, language: str, ctx: str = "", current: str = "", extra: str = "") -> dict | None:
+def make_flow(query: str, language: str, ctx: str = "", current: str = "", extra: str = "", focus: list | None = None) -> dict | None:
     if current:
+        part = ""
+        if focus:
+            part = (f" The user selected node(s) {', '.join(str(x) for x in focus[:12])}: change ONLY those nodes and the arrows "
+                    "touching them (you may add new nodes connected to them, or remove them and reconnect their neighbours). "
+                    "Every other node must keep its id, shape and text exactly.")
         system = ("You edit flowcharts. Apply the user's change to the flowchart below and keep everything else exactly the same "
-                  "(same ids where possible). Reply with the FULL updated flowchart. " + FLOW_DSL + f" Language: {language or 'English'}.")
+                  "(same ids where possible)." + part + " Reply with the FULL updated flowchart. " + FLOW_DSL +
+                  f" Language: {language or 'English'}.")
         user = f"Current flowchart:\n{current[:3500]}\n\nChange: {query[:600]}"
     else:
         system = ("You make clear, correct, exam-useful flowcharts. Follow every requirement the user states (layout, lanes, "
@@ -4641,12 +4915,13 @@ class FlowRequest(BaseModel):
     prompt: str
     current: str = ""
     language: str = "English"
+    focus: list[str] = []              # ids of the boxes the change is limited to (empty = the whole chart)
 
 @app.post("/flowchart")
 def flowchart(req: FlowRequest):
     q = (req.prompt or "").strip()[:600]
     if not q: raise HTTPException(400, "empty")
-    out = make_flow(q, req.language, current=(req.current or "")[:3500])
+    out = make_flow(q, req.language, current=(req.current or "")[:3500], focus=[str(x)[:6] for x in req.focus[:12]])
     if not out: raise HTTPException(503, "busy")
     return out
 
@@ -4656,10 +4931,43 @@ class MindmapRequest(BaseModel):
     expand: str = ""
     have: list[str] = []
     material: str = ""
+    edit: str = ""                     # what the user wants changed, in their words
+    current: str = ""                  # the map (or just the chosen branch) as an indented outline
+    focus: str = ""                    # path to the chosen branch ("Topic > Branch > Point"); empty = the whole map
+
+def edit_mindmap(edit: str, current: str, focus: str, language: str) -> dict | None:
+    """Apply the user's change. With a focus, only that branch is sent and only that branch comes back, so the rest of
+    the map cannot change by accident."""
+    scope = (f"This is ONE BRANCH of a bigger mind map (path: {focus[:200]}). Change only this branch as asked; its first line is "
+             "the branch itself (rename it only if asked). " if focus else
+             "This is the WHOLE mind map; its first line is the central topic. Change exactly what is asked — a branch, a few "
+             "points, the order, the level of detail, or everything — and keep every other line word for word. ")
+    system = ("You edit mind maps. " + scope +
+              "Reply with ONLY the full updated outline in the same format: first line = the top item, then '- ' items, "
+              "'  - ' sub-items, '    - ' details (2 spaces per level, at most 4 levels). Labels 1-8 words, accurate, exam-useful, "
+              f"no numbering, no extra text. Language: {language or 'English'}.")
+    try:
+        raw, _ = llm_patient([{"role": "system", "content": system},
+                              {"role": "user", "content": f"CURRENT OUTLINE:\n{current[:5000]}\n\nCHANGE: {edit[:600]}"}],
+                             "chat", max_tokens=1400, temperature=0.25)
+    except Exception as e:
+        print(f"[mindmap edit] {e}"); return None
+    lines = [l for l in (raw or "").split("\n") if l.strip() and not l.strip().startswith("```")]
+    if lines and re.match(r"^\s*[-*•]", lines[0]): lines[0] = re.sub(r"^\s*[-*•]\s*", "", lines[0])   # a top line written as a bullet
+    tree = parse_outline("\n".join(lines), max_nodes=140)
+    if not tree:                                     # the branch may have lost all its points (or never had any)
+        first = re.sub(r"\*\*|^#+\s*", "", lines[0]).strip() if lines else ""
+        return {"root": {"t": first[:80]}} if first and focus else None
+    return {"root": tree}
 
 @app.post("/mindmap")
 def mindmap(req: MindmapRequest):
     topic = (req.topic or "").strip()[:300]
+    if req.edit.strip() and req.current.strip():
+        out = edit_mindmap(req.edit.strip(), req.current, req.focus.strip(), req.language)
+        if not out: raise HTTPException(503, "busy")
+        if not req.focus.strip(): out["title"] = out["root"]["t"]
+        return out
     if not topic: raise HTTPException(400, "empty")
     out = make_mindmap(topic, req.language, (req.material or "")[:3500], expand=(req.expand or "")[:120], have=req.have[:20])
     if not out: raise HTTPException(503, "busy")
@@ -4691,11 +4999,14 @@ def timetable(req: TimetableRequest):
     if not prompt: raise HTTPException(400, "empty")
     current = "\n".join((req.current or "").splitlines()[:120])
     n_est = max(20, len(current.splitlines()) + 25)
-    system = ("You plan realistic weekly student timetables. Reply with ONLY JSON: "
-              '{"title":"short title","slots":[["Mon","17:00","18:00","Maths","short note or empty","one emoji"]]}. '
-              "Days Mon Tue Wed Thu Fri Sat Sun; 24-hour HH:MM on 5-minute steps; no overlaps within a day; "
-              "sessions 30-90 min with short breaks; subject names 1-3 words; notes ≤ 5 words (chapter/task) or empty. "
-              "Only include school hours, meals, sleep or play if the user mentions them. "
+    system = ("You plan realistic, professional weekly timetables. Reply with ONLY JSON: "
+              '{"title":"short professional title","slots":[["Mon","17:00","17:45","Mathematics","Ch 3 · practice set"]]}. '
+              "EVERY slot has an exact start and end time: 24-hour HH:MM, starting on :00, :15, :30 or :45; no overlaps within a day; "
+              "study sessions 30-90 min with 10-15 min breaks between long blocks; use the times, days and limits the user gives "
+              "(school hours, tuition, exam dates, wake-up / sleep times) and keep the same subject at a consistent time where it helps. "
+              "Activity names are proper titles, 1-3 words (Mathematics, Physics Revision, Break, Mock Test); notes ≤ 6 words naming "
+              "the exact task (chapter, exercise, topic) or empty. No emojis. "
+              "Only include school hours, meals, sleep or play if the user mentions them or asks for a full-day routine. "
               f"Write titles and notes in {req.language or 'English'}. "
               "If a current timetable is given, apply the user's change and return the FULL updated timetable.")
     user = prompt + (f"\n\nCurrent timetable{(' “' + req.title[:60] + '”') if req.title else ''}:\n{current}" if current else "")
@@ -4727,6 +5038,99 @@ def timetable(req: TimetableRequest):
     out.sort(key=lambda x: (x["day"], x["s"]))
     print(f"[timetable] {len(out)} slots via {used}")
     return {"title": str(d.get("title") or "").strip()[:60], "slots": out}
+
+
+# ─────────────────────────────────────────────────────────────────────
+#  PODCAST — pasted / scanned / uploaded material (or just a topic) becomes a two-host conversation;
+#  the page speaks each line with the male and the female neural voice (/tts)
+# ─────────────────────────────────────────────────────────────────────
+class PodcastRequest(BaseModel):
+    text: str
+    language: str = "English"
+    length: str = "medium"            # short | medium | long
+    style: str = "explain"            # explain | revise | story | debate
+    host_m: str = "Arjun"
+    host_f: str = "Meera"
+    title: str = ""
+
+POD_LEN = {"short": (10, 14, "about 3 minutes"), "medium": (20, 26, "about 6 minutes"), "long": (34, 42, "about 10 minutes")}
+POD_STYLE = {
+    "explain": "a friendly explainer: one host knows the topic well and explains, the other asks the questions a curious student "
+               "would ask, reacts naturally, and sums things up in her own words",
+    "revise": "a fast exam-revision show: key definitions, facts, formulas and common mistakes, with quick 'quiz each other' moments",
+    "story": "a story-style episode: open with a real-life hook or a short story, then unpack the ideas through examples",
+    "debate": "a friendly debate: the hosts look at the topic from two sides, weigh the evidence fairly, and agree on what is true",
+}
+
+def _pod_clean(t: str) -> str:
+    t = re.sub(r"```[\s\S]*?```", " ", str(t or ""))
+    t = re.sub(r"\$\$?([^$]+)\$\$?", lambda m: re.sub(r"\\[a-z]+|[{}\\_^]", " ", m.group(1)), t)
+    t = re.sub(r"\*\*|__|[#*_`>|~]|==|\[!\w+\]", " ", t)
+    t = re.sub(r"\[(?:laughs?|music|pause|sfx|sound)[^\]]*\]|\((?:laughs?|music|pause)[^)]*\)", " ", t, flags=re.I)
+    t = re.sub(r"\s+", " ", t).strip()
+    if len(t) > 460:
+        cut = max(t.rfind(". ", 0, 460), t.rfind("? ", 0, 460), t.rfind("! ", 0, 460))
+        t = t[:cut + 1] if cut > 120 else t[:460].rsplit(" ", 1)[0] + "…"
+    return t
+
+def _pod_lines(raw: str, hm: str, hf: str) -> tuple[str, list]:
+    d = _parse_json(raw) or {}
+    items = d.get("lines") or d.get("script") or d.get("dialogue") or _salvage(raw, "t")
+    out = []
+    for it in items if isinstance(items, list) else []:
+        if not isinstance(it, dict): continue
+        sp = str(it.get("s") or it.get("speaker") or it.get("host") or "").strip()
+        tx = _pod_clean(it.get("t") or it.get("text") or it.get("line") or "")
+        if not tx: continue
+        who = "F" if sp.upper().startswith("F") or sp.lower() == hf.lower() or sp.lower() in ("female", "host 2", "b") else "M"
+        out.append({"s": who, "t": tx})
+    if len(out) < 4:                                     # plain "Name: words" lines
+        out = []
+        for m in re.finditer(r"^\s*\**\s*(" + re.escape(hm) + "|" + re.escape(hf) + r"|M|F|Host ?1|Host ?2)\s*\**\s*[:：-]\s*(.+)$", raw or "", re.I | re.M):
+            sp = m.group(1).lower(); tx = _pod_clean(m.group(2))
+            if tx: out.append({"s": "F" if sp in (hf.lower(), "f", "host 2", "host2") else "M", "t": tx})
+    return str(d.get("title") or "").strip(), out
+
+@app.post("/podcast")
+def podcast(req: PodcastRequest):
+    text = re.sub(r"[ \t]+", " ", (req.text or "")).strip()
+    if len(text) < 3: raise HTTPException(400, "empty")
+    text = text[:11000]
+    lo, hi, mins = POD_LEN.get(req.length, POD_LEN["medium"])
+    hm = re.sub(r"[^\w .'-]", "", req.host_m or "Arjun").strip()[:20] or "Arjun"
+    hf = re.sub(r"[^\w .'-]", "", req.host_f or "Meera").strip()[:20] or "Meera"
+    topic_only = len(text) < 300 and "\n" not in text.strip()
+    style = POD_STYLE.get(req.style, POD_STYLE["explain"])
+    system = (f"You write scripts for an educational audio podcast with two hosts: {hm} (male, speaker \"M\") and {hf} (female, "
+              f"speaker \"F\"). Style: {style}. Length: {lo}-{hi} lines ({mins} of audio). Today is {today_str()}.\n"
+              "Reply with ONLY JSON: {\"title\":\"catchy episode title\",\"summary\":\"one sentence\",\"lines\":[{\"s\":\"M\",\"t\":\"what he says\"},"
+              "{\"s\":\"F\",\"t\":\"what she says\"}]}\n"
+              "Rules: the hosts take turns (a speaker may occasionally say two lines in a row); open with a short warm welcome that names "
+              "the show 'Zippy Podcast' and the topic; cover EVERY important idea of the material in a sensible order, with one vivid "
+              "example or analogy for the hard ones; close with a quick recap of the 3-5 key points and a friendly sign-off. "
+              + ("Use accurate, up-to-date textbook knowledge about the topic. " if topic_only else
+                 "Stay FAITHFUL to the material: never add facts that contradict it, never invent numbers, names or dates; you may add "
+                 "simple everyday examples. ")
+              + "Each line is natural SPOKEN language, 1-3 sentences, under 60 words: contractions, short reactions ('Oh, interesting!', "
+              "'Wait, so…', 'Exactly.') but no filler loops. Write numbers, units and formulas as words ('v squared', 'two point five "
+              "metres per second'); no markdown, no emojis, no stage directions, no sound effects, no LaTeX. "
+              f"Write everything in {req.language or 'English'} (the hosts keep their names).")
+    user = (f"TOPIC: {text}" if topic_only else f"MATERIAL{(' — ' + req.title[:80]) if req.title else ''}:\n{text}")
+    room = min(5200, hi * 110 + 400)
+    title, lines = "", []
+    for attempt in range(2):
+        try:
+            raw, used = llm_patient([{"role": "system", "content": system}, {"role": "user", "content": user}], "chat",
+                                    max_tokens=room, temperature=0.7, json_mode=attempt == 0)
+        except Exception as e:
+            print(f"[podcast] {e}"); raise HTTPException(503, "busy")
+        title, lines = _pod_lines(raw, hm, hf)
+        if len(lines) >= 4 and {"M", "F"} <= {x["s"] for x in lines}: break
+        print(f"[podcast] unusable reply (attempt {attempt + 1})")
+        system += f"\nIf JSON is hard, write one line per turn as '{hm}: …' or '{hf}: …'."
+    if len(lines) < 4: raise HTTPException(503, "unusable")
+    print(f"[podcast] {len(lines)} lines via {used}")
+    return {"title": (title or req.title or "Zippy Podcast")[:90], "hosts": {"M": hm, "F": hf}, "lines": lines[:60]}
 
 
 @app.post("/ocr")
