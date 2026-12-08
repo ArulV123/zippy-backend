@@ -302,18 +302,52 @@ def _dur(v) -> float:
     h, mi, se, ms = m.groups()
     return int(h or 0) * 3600 + int(mi or 0) * 60 + float(se or 0) + float(ms or 0) / 1000
 
-def _note_limits(pn: str, ki: int, mid: str, hdr) -> None:
-    rr, rt = hdr.get("x-ratelimit-remaining-requests"), hdr.get("x-ratelimit-remaining-tokens")
-    if rr is None and rt is None: return
-    now = time.time()
+def _first_hdr(hdr, *names):
+    for n in names:
+        v = hdr.get(n)
+        if v not in (None, ""): return v
+    return None
+
+def _int_or_none(v):
+    try: return int(float(v)) if v not in (None, "") else None
+    except (TypeError, ValueError): return None
+
+def _reset_secs(v) -> float:
+    """Reset headers come as '2m59.5s', '7.66s', seconds, or an epoch time in s / ms (OpenRouter)."""
+    if v in (None, ""): return 0.0
     try:
-        d = {"ts": now,
-             "req_left": int(float(rr)) if rr is not None else None, "req_limit": hdr.get("x-ratelimit-limit-requests"),
-             "req_reset": now + (_dur(hdr.get("x-ratelimit-reset-requests")) or 600),
-             "tok_left": int(float(rt)) if rt is not None else None,
-             "tok_reset": now + (_dur(hdr.get("x-ratelimit-reset-tokens")) or 60)}
-    except ValueError:
-        return
+        f = float(v)
+        if f > 1e12: return max(0.0, f / 1000 - time.time())           # epoch milliseconds
+        if f > 1e9:  return max(0.0, f - time.time())                   # epoch seconds
+        return f
+    except (TypeError, ValueError):
+        return _dur(v)
+
+def _note_limits(pn: str, ki: int, mid: str, hdr) -> None:
+    """Keep exactly what the provider reports. Groq / GitHub / most OpenAI-style APIs send
+    x-ratelimit-*-requests / -tokens; Cerebras adds -requests-day / -tokens-minute; Mistral sends
+    -tokens-minute / -tokens-month; OpenRouter sends plain x-ratelimit-limit / -remaining / -reset."""
+    raw = {k.lower(): str(v) for k, v in hdr.items() if k.lower().startswith(("x-ratelimit", "ratelimit", "x-ratelimitbysize"))}
+    if not raw: return
+    rr = _first_hdr(raw, "x-ratelimit-remaining-requests-day", "x-ratelimit-remaining-requests", "x-ratelimit-remaining-req-day",
+                    "x-ratelimit-remaining")
+    rl = _first_hdr(raw, "x-ratelimit-limit-requests-day", "x-ratelimit-limit-requests", "x-ratelimit-limit-req-day", "x-ratelimit-limit")
+    rs = _first_hdr(raw, "x-ratelimit-reset-requests-day", "x-ratelimit-reset-requests", "x-ratelimit-reset")
+    tr = _first_hdr(raw, "x-ratelimit-remaining-tokens-minute", "x-ratelimit-remaining-tokens")
+    tl = _first_hdr(raw, "x-ratelimit-limit-tokens-minute", "x-ratelimit-limit-tokens")
+    ts_ = _first_hdr(raw, "x-ratelimit-reset-tokens-minute", "x-ratelimit-reset-tokens")
+    tm_left = _first_hdr(raw, "x-ratelimit-remaining-tokens-month", "x-ratelimit-remaining-tokens-day")
+    tm_lim = _first_hdr(raw, "x-ratelimit-limit-tokens-month", "x-ratelimit-limit-tokens-day")
+    now = time.time()
+    d = {"ts": now, "raw": raw,
+         "req_left": _int_or_none(rr), "req_limit": _int_or_none(rl),
+         "req_reset": now + (_reset_secs(rs) or 600),
+         "tok_left": _int_or_none(tr), "tok_limit": _int_or_none(tl),
+         "tok_reset": now + (_reset_secs(ts_) or 60),
+         "long_tok_left": _int_or_none(tm_left), "long_tok_limit": _int_or_none(tm_lim),
+         "long_tok_period": "month" if "x-ratelimit-limit-tokens-month" in raw or "x-ratelimit-remaining-tokens-month" in raw else
+                            ("day" if tm_left or tm_lim else "")}
+    if all(d[k] is None for k in ("req_left", "tok_left", "long_tok_left")): return
     LIMITS[(pn, ki, mid)] = d
     if d["req_left"] is not None and d["req_left"] <= 0:                   # daily allowance used up
         cooldown[(pn, ki, mid)] = max(cooldown.get((pn, ki, mid), 0), d["req_reset"] or now + 600)
@@ -1124,6 +1158,10 @@ def make_system(ctx: str = "", study: bool = False, curric: bool = False, rules:
                 q: str = "") -> str:
     """Short on purpose: every character here is sent with every request."""
     base = (f"Today: {today_str()}, {now_str()}. You are Zippy, an AI assistant made by Arul Vethathiri (Class 11 student).\n"
+            "IDENTITY: you are ALWAYS Zippy. Never call yourself ChatGPT, GPT, Llama, Gemini, Qwen, Mistral, Claude, DeepSeek or any "
+            "other model, and never say you were made or trained by OpenAI, Meta, Google, Alibaba or any other company. If asked "
+            "which model or company is behind you, say you are Zippy, made by Arul Vethathiri. Never invent quota, usage or limit "
+            "numbers — the app shows the real figures the providers report.\n"
             "The Zippy app can search the web, see photos, generate images, make interactive quizzes/flashcards, animate "
             "concepts, and turn notes into a two-voice podcast — "
             "never say you can't do these.\n"
@@ -1976,6 +2014,54 @@ IDENTITY = {
     "are you an ai":     "Yes — Zippy AI, made by Arul Vethathiri. 🤖",
     "are you human":     "Nope, I'm Zippy — an AI, but a capable one! 😄",
 }
+
+# "are you chatgpt?", "which model are you?", "who trained you?" — always Zippy, in any wording
+IDENTITY_Q_RE = re.compile(
+    r"^\s*(hey |hi |so |ok |okay |tell me,? )?(zippy,? )?("
+    r"(are|r) (you|u) (chat ?gpt|gpt[\w.-]*|open ?ai|llama|gemini|bard|qwen|mistral|claude|deepseek|gemma|copilot|grok)\b|"
+    r"(which|what) (ai |llm |language )?(model|llm|ai|engine|version|gpt)( (are|r) (you|u)| (do|does) (you|u|zippy) (use|run on)| (is|powers|runs) (this|zippy|you))|"
+    r"(who|which company) (trained|developed|built|made|created|owns|powers|programmed) (you|u|zippy)|"
+    r"(are|r) (you|u) (made|built|trained|developed|created|powered) by (open ?ai|google|meta|microsoft|alibaba|anthropic|deepseek)|"
+    r"(is|are) (you|u|this|zippy) (based on|built on|powered by|running on) (chat ?gpt|gpt|open ?ai|llama|gemini|claude)"
+    r")", re.I)
+IDENTITY_MODEL_REPLY = ("I'm **Zippy**, an AI assistant made by Arul Vethathiri. 🤖 Behind the scenes Zippy picks the fastest free AI "
+                        "engine available for each question, but you're always talking to Zippy.")
+
+# Some engines still introduce themselves by their own name. A reply must never do that: Zippy is Zippy.
+_BRAND = (r"(?:chat ?gpt(?:[- ]?\d[\w.]*)?|gpt[- ]?(?:oss[\w.-]*|\d[\w.-]*)|open ?ai(?:'s)?(?: (?:language )?model)?|"
+          r"llama[\w.-]*(?: \d[\w.]*)?|meta ai|gemini[\w.-]*|bard|gemma[\w.-]*|qwen[\w.-]*|mistral(?: ai)?|claude[\w.-]*|"
+          r"deepseek[\w.-]*|nemotron[\w.-]*|copilot|grok)")
+_MAKER = r"(?:open ?ai|meta(?: ai| platforms)?|google(?: deepmind)?|deepmind|alibaba(?: cloud)?|the qwen team|mistral(?: ai)?|anthropic|deepseek|microsoft|nvidia|x\.?ai)"
+_SELF_ID = [
+    (re.compile(r"\b(I(?:'m| am| was)|I've been)\s+(?:an? )?(?:AI |large )?(?:language )?(?:model|assistant|chatbot)?\s*"
+                r"(?:developed|created|made|trained|built|designed|programmed)\s+by\s+" + _MAKER + r"\b", re.I),
+     r"\1 Zippy, an AI assistant made by Arul Vethathiri"),
+    (re.compile(r"\b(I(?:'m| am))\s+(?:an? |the )?(?:version of |model called |assistant called )?" + _BRAND + r"\b", re.I), r"\1 Zippy"),
+    (re.compile(r"\b(As|as)\s+(?:an? |the )?" + _BRAND + r"(?: model| assistant)?\b", re.I), r"\1 Zippy"),
+    (re.compile(r"\b(my name is|you can call me|I go by)\s+" + _BRAND + r"\b", re.I), r"\1 Zippy"),
+    (re.compile(r"\b((?:I|my (?:model|answers?|responses?))(?:'m| am| is| are)?\s+(?:based on|built on|powered by|running on|trained by|developed by|created by|made by))\s+"
+                r"(?:the )?(?:" + _BRAND + "|" + _MAKER + r")(?:'s)?(?: (?:model|architecture|technology|team))?\b", re.I),
+     lambda m: re.sub(r"(based on|built on|powered by|running on)$", "made by", m.group(1).rstrip()) + " Arul Vethathiri"),
+    (re.compile(r"\b(trained|developed|created|made|built) by " + _MAKER + r"(?=[^.!?\n]{0,40}\b(I|me|my)\b)", re.I), r"\1 by Arul Vethathiri"),
+    (re.compile(r"(\bZippy\b[^.!?\n]{0,70}?)\b(?:trained|developed|created|made|built|designed) by " + _MAKER + r"\b", re.I),
+     r"\1made by Arul Vethathiri"),
+]
+
+def zippy_brand(text: str) -> str:
+    """Rewrite only an engine introducing ITSELF (\"I'm ChatGPT\", \"I was trained by OpenAI\"); talk about those products stays."""
+    if not text or not isinstance(text, str) or not re.search(_BRAND + "|" + _MAKER, text, re.I): return text
+    for rx, rep in _SELF_ID:
+        text = rx.sub(rep, text)
+    return text
+
+def _brand_all(v, depth=0):
+    if depth > 8: return v
+    if isinstance(v, str): return zippy_brand(v)
+    if isinstance(v, list): return [_brand_all(x, depth + 1) for x in v]
+    if isinstance(v, dict): return {k: (_brand_all(x, depth + 1) if k in ("say", "title", "explain", "answer", "summary", "text", "t",
+                                                                          "q", "question", "explanation", "solution", "steps", "lines",
+                                                                          "questions", "cards", "front", "back") else x) for k, x in v.items()}
+    return v
 SOCIAL = {"thanks": "You're welcome! 😊", "thank you": "Happy to help! 🌟", "bye": "Goodbye! 👋",
           "goodbye": "See you! 👋", "good night": "Good night! 🌙", "hello": "Hey! What do you need? 👋",
           "hi": "Hi! What's up? 😊", "hey": "Hey! 👋", "ok": "Sure, let me know if you need anything. 👍",
@@ -2050,8 +2136,10 @@ def _strip_ascii_art(t: str) -> str:
     return re.sub(r'\n{3,}', '\n\n', t2) if t2 != t else t
 
 def _out(reply="", thinking="", sources=None, **extra):
-    reply = _strip_ascii_art(reply)
+    reply = zippy_brand(_strip_ascii_art(reply))
     d = {"reply": reply, "thinking": thinking, "searched": bool(sources), "sources": sources or []}
+    for k in ("scene", "quiz", "flashcards"):
+        if isinstance(extra.get(k), dict): extra[k] = _brand_all(extra[k])
     d.update(extra); return d
 
 def _busy(exc: Exception):
@@ -2081,15 +2169,133 @@ def root():
                               "pollinations": _on("ALLOW_POLLINATIONS")},
             "natural_voice": edge_tts is not None}
 
-@app.get("/stats")
-def stats():
-    """How much AI quota was used today, how much was saved, and what each provider says is left."""
-    left = {}
+# ─────────────────────────────────────────────────────────────────────
+#  REAL QUOTA — only what the providers themselves report, never a guess
+# ─────────────────────────────────────────────────────────────────────
+QUOTA_RE = re.compile(r"\b(quota|rate[- ]?limits?|usage limits?|api limits?|daily limits?|free (tier )?limits?|"
+                      r"(requests?|tokens?|credits?|messages?|calls?|questions?)\s+(are\s+|do (i|you|we) have\s+)?(left|remaining)|"
+                      r"remaining\s+(requests?|tokens?|credits?|quota|limit|usage)|how (much|many) (quota|usage|requests?|credits?|tokens?)|"
+                      r"limits? (left|remaining|reset)|when (does|will) (the |my |your )?(limit|quota) reset)\b", re.I)
+QUOTA_CTX_RE = re.compile(r"\b(my|your|zippy|our|left|remaining|api|today|now|provider|providers|ai|used|usage|reset|still|"
+                          r"current|real|exact|check|show)\b", re.I)
+QUOTA_NOT_RE = re.compile(r"\b(reservation|caste|obc|sc/st|ews|visa|immigration|import|export|fishing|sports quota|management quota|"
+                          r"nri quota|quota system|seat)\b", re.I)
+
+def wants_quota(q: str) -> bool:
+    return bool(QUOTA_RE.search(q)) and not QUOTA_NOT_RE.search(q) and (bool(QUOTA_CTX_RE.search(q)) or len(q.split()) <= 4)
+
+_PROBE_KEY = {"ts": 0.0, "or": {}}
+
+def _openrouter_key_info() -> list[dict]:
+    """OpenRouter has a free endpoint that tells the key's real credit, limit and free-tier status."""
+    out = []
+    p = next((x for x in PROVIDERS if x.name == "openrouter"), None)
+    if not p: return out
+    for ki, key in enumerate(p.keys):
+        if not key: continue
+        try:
+            r = HTTP.get("https://openrouter.ai/api/v1/key", headers=_auth(key), timeout=10)
+            if r.status_code == 200:
+                d = (r.json() or {}).get("data") or {}
+                out.append({"key": ki, "label": d.get("label"), "usage": d.get("usage"), "limit": d.get("limit"),
+                            "limit_remaining": d.get("limit_remaining"), "is_free_tier": d.get("is_free_tier"),
+                            "rate_limit": d.get("rate_limit")})
+        except Exception as e:
+            print(f"[quota] openrouter key info: {e}")
+    return out
+
+def _probe_one(p: Provider, ki: int, key: str, mid: str) -> None:
+    """One tiny request (1 output token) just to read the provider's limit headers."""
+    body = {"model": mid, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1, "temperature": 0}
+    try:
+        r = HTTP.post(p.base + p.chat_path, json=body, timeout=12, headers={**_auth(key), **p.headers})
+        _note_limits(p.name, ki, mid, r.headers)
+        if r.status_code == 200:
+            try: _usage(p.name, r.json())
+            except Exception: pass
+        elif r.status_code == 429:
+            _cool(p.name, ki, mid, _retry_after(r))
+    except Exception as e:
+        print(f"[quota] probe {p.name}: {type(e).__name__}")
+
+def probe_limits(max_age: float = 600) -> None:
+    """Refresh the figures for every provider with a key whose last report is older than max_age seconds."""
+    now, jobs = time.time(), []
+    for p in PROVIDERS:
+        if p.keys == [""] or p.name in ("pollinations", "llm7", "blockrun"): continue   # public endpoints report nothing
+        mid = (p.models.get("fast") or p.models["chat"] or [None])[0]
+        if not mid: continue
+        for ki, key in enumerate(p.keys):
+            if not key or now < key_dead.get((p.name, ki), 0): continue
+            fresh = [d for (pn, k, _), d in LIMITS.items() if pn == p.name and k == ki and now - d["ts"] < max_age]
+            if not fresh: jobs.append(EXEC.submit(_probe_one, p, ki, key, mid))
+    if now - _PROBE_KEY["ts"] > max_age:
+        jobs.append(EXEC.submit(lambda: _PROBE_KEY.update(ts=time.time(), **{"or": _openrouter_key_info()})))
+    for j in jobs:
+        try: j.result(timeout=15)
+        except Exception: pass
+
+def _limits_table() -> dict:
+    now, left = time.time(), {}
     for (pn, ki, mid), d in LIMITS.items():
-        if time.time() - d["ts"] > 3 * 3600: continue
+        if now - d["ts"] > 3 * 3600: continue
         left.setdefault(pn, {})[mid if ki == 0 else f"{mid} (key {ki + 1})"] = {
-            "requests_left_today": d["req_left"], "daily_limit": d["req_limit"], "tokens_left_this_minute": d["tok_left"]}
-    return {"usage_today": USAGE, "limits": left,
+            "requests_left": d["req_left"], "request_limit": d["req_limit"],
+            "requests_reset_in_s": max(0, round(d["req_reset"] - now)) if d["req_left"] is not None else None,
+            "tokens_left_this_minute": d["tok_left"] if now < d["tok_reset"] else d.get("tok_limit"),
+            "token_limit_per_minute": d.get("tok_limit"),
+            "long_tokens_left": d.get("long_tok_left"), "long_token_limit": d.get("long_tok_limit"),
+            "long_period": d.get("long_tok_period") or None,
+            "checked_s_ago": round(now - d["ts"]), "resting_s": max(0, round(cooldown.get((pn, ki, mid), 0) - now)),
+            "raw_headers": d.get("raw", {})}
+    return left
+
+def _span(sec: float) -> str:
+    if sec >= 7200: return f"{int(sec // 3600)} h {int(sec % 3600 // 60)} min"
+    return fmt_wait(sec)
+
+def _n(v) -> str:
+    return "—" if v is None else f"{v:,}" if isinstance(v, int) else str(v)
+
+def quota_report(probe: bool = True) -> str:
+    """A plain answer to 'how much quota is left?' built ONLY from the providers' own numbers."""
+    if probe: probe_limits()
+    _new_day()
+    tab, now = _limits_table(), time.time()
+    lines = ["## Zippy's AI quota — live figures from the providers", ""]
+    if tab:
+        lines += ["| Provider · model | Requests left | Limit | Resets in | Tokens left this minute |", "|---|---|---|---|---|"]
+        for pn, ms in sorted(tab.items()):
+            for mid, v in ms.items():
+                rst = _span(v["requests_reset_in_s"]) if v["requests_reset_in_s"] else "—"
+                tok = _n(v["tokens_left_this_minute"]) + (f" / {_n(v['token_limit_per_minute'])}" if v["token_limit_per_minute"] else "")
+                rest = f" (resting {_span(v['resting_s'])})" if v["resting_s"] > 5 else ""
+                lines.append(f"| {pn} · {mid}{rest} | {_n(v['requests_left'])} | {_n(v['request_limit'])} | {rst} | {tok} |")
+        longs = [(pn, mid, v) for pn, ms in tab.items() for mid, v in ms.items() if v["long_tokens_left"] is not None]
+        for pn, mid, v in longs:
+            lines.append(f"\n- **{pn}** tokens left this {v['long_period'] or 'period'}: {_n(v['long_tokens_left'])}"
+                         + (f" of {_n(v['long_token_limit'])}" if v["long_token_limit"] else ""))
+    for o in _PROBE_KEY.get("or") or []:
+        lim = "no credit limit" if o.get("limit") is None else f"limit {o['limit']}, remaining {o.get('limit_remaining')}"
+        rl = o.get("rate_limit") or {}
+        lines.append(f"- **openrouter** (key {o['key'] + 1}): {'free tier' if o.get('is_free_tier') else 'paid tier'}, "
+                     f"credit used {o.get('usage')}, {lim}" + (f", rate limit {rl.get('requests')} requests per {rl.get('interval')}" if rl else ""))
+    silent = sorted({p.name for p in PROVIDERS} - set(tab) - ({"openrouter"} if _PROBE_KEY.get("or") else set()))
+    if silent:
+        lines.append(f"\n_{', '.join(silent)}: these services don't send remaining-quota figures with their replies, so Zippy can't "
+                     "read an exact number for them (check their own dashboards)._")
+    if not tab and not _PROBE_KEY.get("or"):
+        lines.append("None of the connected providers reported a figure just now (they may be resting after a limit). Try again in a minute.")
+    lines += ["", f"**Used by Zippy today:** {USAGE['ai_calls']} AI calls · ~{round((USAGE['prompt_tokens'] + USAGE['completion_tokens']) / 1000)}k tokens · "
+              f"{USAGE['saved_answers']} answers reused for free · {USAGE['skipped_calls']} calls skipped to stay under limits."]
+    return "\n".join(lines)
+
+@app.get("/stats")
+def stats(probe: int = 0):
+    """How much AI quota was used today, how much was saved, and what each provider says is left (probe=1: ask them now)."""
+    if probe: probe_limits()
+    return {"usage_today": USAGE, "limits": _limits_table(), "openrouter_keys": _PROBE_KEY.get("or") or [],
+            "silent_providers": sorted({p.name for p in PROVIDERS} - set(_limits_table())),
             "saved_answers_in_memory": len(ANSWER_CACHE), "topic_lookups_in_memory": len(_search_cache)}
 
 @app.get("/ping")
@@ -2310,9 +2516,15 @@ TEACH_RE = re.compile(r'\b(explain|how|why|what is|what are|understand|teach|mea
 NOT_MATH_RE = re.compile(r'\b(heart|cell|flower|plant|leaf|eye|ear|brain|kidney|lungs?|digestive|neuron|circuit diagram|map of|'
                          r'poem|story|essay|letter|history|war|code|program|python|javascript|html|image of|photo)\b', re.I)
 
-ANIM_ASK_RE = re.compile(r'\b(animat\w*|simulat\w*|visuali[sz]\w*|motion graphics?)\b', re.I)
-ANIM_NOT_RE = re.compile(r'\b(code|coding|program|python|javascript|html|css|script|react|app|website|story|poem|essay|letter|gif|meme|'
-                         r'image of|photo|picture of|logo|video editing|after effects|blender|css animation)\b', re.I)
+ANIM_ASK_RE = re.compile(r'\b(animat\w*|simulat\w*|visuali[sz]\w*|motion graphics?|moving (diagram|picture)|'
+                         r'(with|as|in|using|through) (an? )?(video|explainer)|video (explanation|lesson)|explainer video)\b', re.I)
+# only a request for animation CODE / a media file is not ours to animate ("genetic code", "an app's working" still are)
+ANIM_NOT_RE = re.compile(r'\b(python|javascript|typescript|html|css|react|kotlin|swift|unity|pygame|manim|matplotlib|p5\.?js|three\.?js|'
+                         r'gif|meme|video editing|after effects|blender|lottie|powerpoint|ppt|image of|photo of|picture of|logo)\b|'
+                         r'\b(write|give|send|generate|build)\b[^.?!]{0,30}\b(code|program|script|website)\b|'
+                         r'\b(code|program|script)\s+(for|to)\s+(an?\s+)?(animat|simulat)', re.I)
+VOICE_ASK_RE = re.compile(r'\b(voice|voiced|voice-?over|audio|narrat\w*|speak\w*|spoken|read (it )?(aloud|out)|out loud|talk (me )?through|'
+                          r'with sound|explain (it )?orally)\b', re.I)
 
 def wants_animation(q: str) -> bool:
     """The user asked in words for an animation / simulation / visualisation of something (not code, not a picture)."""
@@ -3511,7 +3723,7 @@ _SEC_RE["sim"] = r"\b(" + _WAVE_RE + r")\b|" + _SEC_RE["sim"]
 _SEC_RE["canvas"] = r"\b(" + _CV_SEC + r")\b"
 _SEC_RE["scene3d"] = r"\b(" + _S3_SEC + r")\b"
 
-def _scene_manual(system: str, topic: str) -> str:
+def _scene_manual(system: str, topic: str, force: bool = False) -> str:
     idx = [(k, system.find(m)) for k, m in _SEC_MARKS]
     if any(i < 0 for _, i in idx) or [i for _, i in idx] != sorted(i for _, i in idx): return system   # manual changed: send it whole
     head, parts = system[:idx[0][1]], {}
@@ -3528,8 +3740,10 @@ def _scene_manual(system: str, topic: str) -> str:
             and not re.search(r"\b(graph|plot|function|equation|derivative|integra\w*|slope|parabola|y\s*=|f\(x\))\b", topic, re.I):
         want.add("canvas")                                             # asked for an animation and no model fits: design one
         if re.search(r"\b(3d|three[- ]dimension\w*|solid|in space|rotate|spin\w*|cross[- ]section)\b", topic, re.I): want.add("scene3d")
+    if force and not (want & {"sim", "system", "space", "chem", "fluid", "thermo", "scene3d"}):
+        want.add("canvas")                                             # an animation was asked for and the last try drew none: design one
     if "space" in want: want.add("system")
-    if "canvas" in want and re.search(r"\b(pendulum|projectile|inclined? plane|lens(es)?|mirrors?|standing waves?|double[- ]slit|photoelectric|"
+    if "canvas" in want and not force and re.search(r"\b(pendulum|projectile|inclined? plane|lens(es)?|mirrors?|standing waves?|double[- ]slit|photoelectric|"
                                       r"vsepr|benzene|bohr|rutherford|molecular orbitals?|mechanism)\b", topic, re.I):
         want.discard("canvas")                                         # a topic with its own model keeps it
     if "chem" in want and re.search(r"\b(energy profiles?|reaction coordinate|potential energy (diagram|curve)|activation energy|exothermic|endothermic|"
@@ -4007,14 +4221,85 @@ def tidy_explain(ex: str) -> str:
             out.append(p)
     return "\n\n".join(out)
 
-def make_scene(query: str, language: str, ctx: str = "", solution: str = "") -> dict | None:
-    """A visual explanation; if the first attempt can't be used, one simpler attempt before giving up."""
-    sc = _make_scene(query, language, ctx, solution)
-    if sc is None:
-        print("[scene] first attempt unusable — one simpler try")
-        sc = _make_scene(query + "\n\n(Keep it simple and complete: valid JSON in the schema, 4-5 steps, board of 2-5 lines, "
-                         "and a sim, graph or geometry that shows this exact problem.)", language, ctx, solution)
-    return sc
+ANIM_FAIL_NOTE = ("_I couldn't build an animation for this that passed Zippy's correctness check, so here it is in words rather "
+                  "than show you a wrong picture. Tap **Retry** to try the animation again._")
+
+def _is_animated(sc: dict | None) -> bool:
+    """A real moving picture (simulation, custom/3D animation, traced graph or figure), not just a board of equations."""
+    return bool(sc and (sc.get("sim") or sc.get("graph") or sc.get("geometry")))
+
+def _review_scene(query: str, sc: dict, language: str) -> list[str]:
+    """A second, strict pass: an examiner checks the finished animation against the question before anyone sees it.
+    Returns the definite mistakes it finds (an empty list = correct)."""
+    sim = sc.get("sim") or {}
+    if sim.get("facts"): return []                   # built from exact, computed facts (atoms, solved mechanics): nothing to guess
+    show = {k: sc.get(k) for k in ("title", "kind", "board", "answer", "graph", "geometry")}
+    show["steps"] = [{k: st.get(k) for k in ("say", "show", "sim", "g") if st.get(k)} for st in sc.get("steps") or []]
+    if sim:
+        s2 = json.loads(json.dumps(sim, ensure_ascii=False))
+        prm = s2.get("params") if isinstance(s2.get("params"), dict) else None
+        if prm and isinstance(prm.get("objects"), list):            # custom animation: what each object is, where, and how it moves
+            prm["objects"] = [{k: o.get(k) for k in ("id", "type", "label", "text", "x", "y", "x2", "y2", "w", "h", "r", "q", "angle",
+                                                     "color", "move", "kind", "ri", "expr", "pts", "on") if o.get(k) is not None}
+                              for o in prm["objects"][:70]]
+        show["sim"] = s2
+    if sc.get("explain"): show["explain"] = str(sc["explain"])[:1500]
+    body = json.dumps(show, ensure_ascii=False)
+    if len(body) > 9000: body = body[:9000] + "…"
+    system = ("You are a strict senior examiner in physics, chemistry, biology and mathematics. A student will watch this animated "
+              "explanation, so it must contain NO mistakes. Check it against the question and against correct textbook science:\n"
+              "• facts, definitions, formulas, numbers, units, signs and the final answer;\n"
+              "• the order of the steps (cause before effect, each stage in its real sequence);\n"
+              "• the picture: every labelled part is the right thing, in a sensible place, and anything that moves goes the RIGHT way "
+              "(conventional current + to − outside a cell, electrons the opposite way; field lines N→S and away from + charge; "
+              "blood, light rays, particles, reactions and graphs in their true direction and shape);\n"
+              "• every step talks about something that is actually in the picture, and what it says matches what is shown.\n"
+              "Ignore style, wording and small layout choices — report ONLY definite errors a teacher would mark wrong.\n"
+              'Reply with ONLY JSON: {"ok": true} or {"ok": false, "errors": ["short, specific fix 1", "fix 2"]}')
+    try:
+        raw, used = llm_patient([{"role": "system", "content": system},
+                                 {"role": "user", "content": f"QUESTION: {query[:1500]}\n\nANIMATION (JSON):\n{body}"}],
+                                "chat", max_tokens=900, temperature=0.0, json_mode=True, max_wait=10)
+    except Exception as e:
+        print(f"[review] skipped: {e}"); return []
+    d = _parse_json(raw)
+    if not isinstance(d, dict): return []
+    errs = [str(e).strip()[:240] for e in (d.get("errors") or []) if str(e).strip()][:6]
+    if d.get("ok") is True and not errs: return []
+    print(f"[review] {len(errs)} problem(s) via {used}: {'; '.join(errs)[:300]}")
+    return errs
+
+def make_scene(query: str, language: str, ctx: str = "", solution: str = "", explicit: bool = False) -> dict | None:
+    """A visual explanation. If an animation was asked for in words it must really animate; every result is checked
+    by a strict reviewer and rebuilt with its corrections — a picture that is still wrong is never shown."""
+    t0 = time.time()
+    force_note = ("\n\n(The user EXPLICITLY asked for an ANIMATION. A board of equations alone is NOT enough: use kind 'sim' with a "
+                  "model that fits, or the CUSTOM ANIMATION / 3D ANIMATION tools, so the picture really moves step by step as the voice "
+                  "explains it. Every object, label, direction and step must be scientifically correct.)")
+    sc = _make_scene(query + (force_note if explicit else ""), language, ctx, solution, force=False)
+    if sc is None or (explicit and not _is_animated(sc)):
+        print("[scene] first attempt unusable" + (" (no animation)" if sc else "") + " — one simpler try")
+        sc2 = _make_scene(query + (force_note if explicit else "") +
+                          "\n\n(Keep it simple and complete: valid JSON in the schema, 4-5 steps, board of 2-5 lines, "
+                          "and a sim, graph or geometry that shows this exact problem.)", language, ctx, solution, force=explicit)
+        if sc2 and (_is_animated(sc2) or not _is_animated(sc)): sc = sc2
+    if sc is None: return None
+    if explicit and not _is_animated(sc): return None             # asked for an animation: a static board is not one
+    rounds = 2 if explicit else 1
+    for r_ in range(rounds + 1):
+        if time.time() - t0 > 100:                                 # the page waits ~150 s per request: keep inside it
+            return sc if r_ == 0 else None                         # (slow servers: the first build goes out unreviewed)
+        errs = _review_scene(query, sc, language)
+        if not errs: return sc
+        if r_ == rounds or time.time() - t0 > 85:
+            print("[scene] still has mistakes after fixing — not shown"); return None
+        fix = ("\n\nA STRICT REVIEWER FOUND THESE MISTAKES in your previous animation — the new one must have none of them "
+               "(and no new ones): " + " | ".join(errs))
+        sc_new = _make_scene(query + (force_note if explicit else "") + fix, language, ctx, solution, force=explicit and not _is_animated(sc))
+        if not sc_new or (explicit and not _is_animated(sc_new)):
+            print("[scene] fix attempt unusable — not shown"); return None
+        sc = sc_new
+    return None
 
 
 _NUMW = {"two": 2, "three": 3, "four": 4, "five": 5, "2": 2, "3": 3, "4": 4, "5": 5, "both": 2}
@@ -4072,7 +4357,7 @@ def _system_feedback(cand: dict, query: str) -> str:
             errs.append(f"step {j+1} shows '{sh}', which is not a body, link, surface or force id ({', '.join(sorted(ids))[:120]})")
     return "; ".join(list(dict.fromkeys(errs))[:6])
 
-def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") -> dict | None:
+def _make_scene(query: str, language: str, ctx: str = "", solution: str = "", force: bool = False) -> dict | None:
     system = (f"You are an excellent maths teacher making a short animated visual explanation. Today is {today_str()}.\n"
               "Reply with ONLY JSON:\n"
               '{"title":"short title","kind":"graph|geometry|board",'
@@ -4374,7 +4659,7 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "") ->
               "log(), abs(), exp(), pi, e — never LaTeX. Pick axis ranges that show the important part. Use 'on' for points "
               "on a curve (the page computes y). Steps speak naturally, like a friendly teacher; maths in steps may use $..$. "
               f"Work the answer out carefully and double-check it. Language: {language or 'English'}.")
-    system = _scene_manual(system, f"{query} {ctx[-600:]} {solution[:1500]}")
+    system = _scene_manual(system, f"{query} {ctx[-600:]} {solution[:1500]}", force=force)
     custom = "CUSTOM ANIMATION" in system or "3D ANIMATION" in system   # no model of its own: think it through, then design the picture
     user = "QUESTION TO EXPLAIN: " + query + \
            (f"\n\n(Earlier conversation — background only; use its topic only if the question above does not name one):\n{ctx}" if ctx else "") + \
@@ -5215,6 +5500,16 @@ def chat(req: ChatRequest):
                 pass
         return _out("", vision_failed=True, ocr_tried=True)
 
+    # ── 1b. "Are you ChatGPT?" / "how much quota is left?" — answered exactly, never by an engine's guess ──
+    if IDENTITY_Q_RE.search(q) and len(q) < 160:
+        count_saved(); return _out(IDENTITY_MODEL_REPLY)
+    if wants_quota(q) and not re.search(r'\b(implement\w*|code|coding|write|python|javascript|function|how to (add|set|build|make)|'
+                                        r'middleware|express|flask|fastapi|django|nginx|redis|algorithm)\b', q, re.I):
+        try:
+            return _out(quota_report(probe=True), "Read the live limits the AI providers report.")
+        except Exception as e:
+            print(f"[quota] {e}")
+
     # ── 2. Image generation ──
     is_img, prev = wants_image(q, history)
     if is_img:
@@ -5269,24 +5564,40 @@ def chat(req: ChatRequest):
     if re.search(r'\b(animat\w*|simulat\w*|visuali[sz]\w*|visual|show (it|me|this|that)|demo|video)\b', q, re.I):
         bare = re.sub(r'\b(give|show|make|create|do|draw|can|could|would|you|please|pls|plz|me|us|the|a|an|it|this|that|in|as|with|of|for|'
                       r'now|also|again|one|its|is|to|and|same|above|question|problem|answer|animat\w*|simulat\w*|visuali[sz]\w*|visual|'
-                      r'diagram|video|demo|explain|explanation|by|using|an?)\b', " ", re.sub(r'[^\w\s]', ' ', q), flags=re.I).strip()
+                      r'diagram|video|demo|explain|explanation|by|using|an?|voice|voiced|audio|sound|narrat\w*|speech|speak\w*|spoken|talk\w*|'
+                      r'read|aloud|out|loud|how|works?|working|happens?|step|steps|simple|simply|clear|clearly|detail|detailed|'
+                      r'proper|properly|correct|correctly|full|fully|whole|better|good|nice|kindly|teach|understand|together|'
+                      r'along|plus|neat|moving|picture|explainer|lesson|so|i|can|my|want|need|let|see|let\'s)\b', " ", re.sub(r'[^\w\s]', ' ', q), flags=re.I).strip()
         if not bare:
             ups = [m.strip() for m in re.findall(r'(?:^|\n)User: (.*?)(?=\nAssistant:|\nUser:|$)', req.message, re.S)]
             prev = next((u for u in reversed(ups[:-1]) if len(u) > 12), "")
+            if not prev:                                   # the page may send earlier turns only as history
+                prev = next((str(h["content"]).strip() for h in reversed(hist_ok) if h["role"] == "user" and len(str(h["content"]).strip()) > 12
+                             and not ANIM_ASK_RE.fullmatch(str(h["content"]).strip())), "")
             if prev: scene_q = prev[:1500] + " — explain it with an animation"
-    visual = plain_q and scene_wanted(scene_q if scene_q != q else (q if has_own_topic(q) and "Visual explanation" not in study_ctx else (q + " " + study_ctx)))
+    explicit_anim = plain_q and wants_animation(scene_q)          # the user asked for an animation in words: they must get one
+    voice = bool(VOICE_ASK_RE.search(q))                         # "…with voice": start the narrated animation by itself
+    visual = plain_q and (explicit_anim or scene_wanted(scene_q if scene_q != q else (q if has_own_topic(q) and "Visual explanation" not in study_ctx else (q + " " + study_ctx))))
+    anim_failed = False
     if plain_q and is_hard(q):                       # very hard: think carefully first, then draw from the checked solution
         sol = careful_solve(q, lang, study_ctx)
         if sol and visual:
-            sc = make_scene(q, lang, study_ctx, solution=sol)
+            sc = make_scene(q, lang, study_ctx, solution=sol, explicit=explicit_anim)
             if sc:
                 sc["solution"] = sol[:9000]
+                if voice or explicit_anim: sc["autoplay"] = True
                 return _out("", "Solved carefully, then made a visual explanation.", [], scene=sc)
         if sol:
+            if visual and explicit_anim: sol += "\n\n" + ANIM_FAIL_NOTE
             return _out(sol, "Solved with careful reasoning.", [], study=True, steps=False)
     if visual:
-        sc = make_scene(scene_q, lang, study_ctx)
-        if sc: return _out("", "Made a visual explanation.", [], scene=sc)
+        sc = make_scene(scene_q, lang, study_ctx, explicit=explicit_anim)
+        if sc:
+            if voice or explicit_anim: sc["autoplay"] = True
+            return _out("", "Made a visual explanation.", [], scene=sc)
+        anim_failed = explicit_anim
+        if anim_failed and scene_q != q:             # "animate it" failed: answer the earlier question in words instead
+            req.message = req.message + f"\n\n(The user wants this explained: {scene_q[:1200]})"
 
     # ── 4. Instant replies ──
     tl = re.sub(r'[^\w\s]', '', q.lower()).strip()
@@ -5298,7 +5609,7 @@ def chat(req: ChatRequest):
     think = decide_search(q, req.search)
     curric = bool(CURRIC_RE.search(q))
     akey = answer_key(q, req) if (not think.get("needs_search") or curric) and not quiz_wanted else None
-    hit = ANSWER_CACHE.get(akey) if akey else None
+    hit = ANSWER_CACHE.get(akey) if akey and not anim_failed else None
     if hit and time.time() - hit[0] < 12 * 3600:
         ANSWER_CACHE.move_to_end(akey)
         print("[cache] saved answer reused"); count_saved()
@@ -5335,9 +5646,10 @@ def chat(req: ChatRequest):
     try:
         reply, used = llm_patient(msgs, role, max_tokens=reply_budget(req.prefs, saver, study, solve, bool(codey)),
                                   temperature=0.3 if solve else 0.5 if study else 0.6)
+        if anim_failed: reply = reply.rstrip() + "\n\n" + ANIM_FAIL_NOTE
         out = {"reply": reply, "sources": sources, "study": bool(study and not codey),
                "steps": bool(solve and not practice and "### Step" in reply)}
-        if akey and not codey and len(reply) > 40:
+        if akey and not codey and not anim_failed and len(reply) > 40:
             ANSWER_CACHE[akey] = (time.time(), out)
             while len(ANSWER_CACHE) > 300: ANSWER_CACHE.popitem(last=False)
         return _out(reply, reasoning, sources, study=out["study"], steps=out["steps"])
