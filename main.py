@@ -2532,6 +2532,7 @@ def wants_animation(q: str) -> bool:
 
 def scene_wanted(q: str) -> bool:
     if wants_animation(q): return True                                 # asked for an animation: always make one (a custom one if no model fits)
+    if _SYM_RE.search(q) and any(re.search(rx, q, re.I) for _, rx in _SYM_SOLIDS): return True   # planes of symmetry: drawn exactly in 3D
     if auto_element(q) and (TEACH_RE.search(q) or VIS_ASK_RE.search(q) or re.search(
             r"\b(structure|configuration|distribution|shells?|arrangement|electrons?|model|diagram|show|draw|valenc\w*|orbitals?)\b", q, re.I)):
         return True                                                    # the atom of an element: its exact shells and configuration
@@ -4771,10 +4772,144 @@ def auto_ladder(q: str) -> dict | None:
                "\n\n".join(f"**Step {i+2}:**\n\n$${b}$$" for i, b in enumerate(board)) + "\n\n**Answer:** " + ans + ".")
     return pack("Ladder against a wall", objs, st, board, ans, explain, ans, "ladder against a wall — a right triangle")
 
+# ── PLANES OF SYMMETRY of solids — drawn exactly in 3D: the solid see-through, each plane appearing in turn ──
+_SYM_RE = re.compile(r"\b(planes? of (reflection(al)? )?symmetry|symmetry planes?|mirror planes?|planes? of reflection|reflection(al)? symmetry)\b", re.I)
+_SYM_SOLIDS = [("cube", r"\bcubes?\b"), ("square_pyramid", r"\b(square|regular) (based |base )?pyramid|\bpyramid\b"),
+               ("tri_prism", r"\b(triangular|equilateral) prism|\bprism\b"), ("tetrahedron", r"\btetrahedr\w*"),
+               ("square_cuboid", r"\bcuboid\b.{0,40}\bsquare (base|ends?|faces?)|\bsquare (base|ended)\b.{0,20}\bcuboid|square prism"),
+               ("cuboid", r"\b(cuboids?|rectangular (box|prism|parallelepiped|block)|brick|match ?box)\b"),
+               ("cylinder", r"\bcylinders?\b"), ("cone", r"\bcones?\b"), ("sphere", r"\b(spheres?|ball)\b")]
+
+def auto_symmetry(q: str) -> dict | None:
+    if not _SYM_RE.search(q): return None
+    kind = next((k for k, rx in _SYM_SOLIDS if re.search(rx, q, re.I)), None)
+    if not kind: return None
+    s2 = math.sqrt(2) / 2
+    # square planes (their sides' directions are chosen by the page), big enough to cover the solid in every direction
+    P = lambda pid, n, c=(0, 0, 0), w=3.2, h=None, col="blue": {"id": pid, "type": "plane", "normal": list(n), "c": list(c),
+                                                                  "w": max(w, h or 0), "color": col, "opacity": 0}
+    planes, groups, solid, extra = [], [], [], []
+    if kind == "cube":
+        solid = [{"id": "solid", "type": "box", "c": [0, 0, 0], "size": [2, 2, 2], "color": "teal", "opacity": .35, "names": ["cube"]}]
+        planes = [P("pA", (1, 0, 0), w=2.9), P("pB", (0, 1, 0), w=2.9), P("pC", (0, 0, 1), w=2.9),
+                  P("pD", (s2, s2, 0), w=3.6, h=2.9, col="orange"), P("pE", (s2, -s2, 0), w=3.6, h=2.9, col="orange"),
+                  P("pF", (s2, 0, s2), w=3.6, h=2.9, col="purple"), P("pG", (s2, 0, -s2), w=3.6, h=2.9, col="purple"),
+                  P("pH", (0, s2, s2), w=3.6, h=2.9, col="green"), P("pI", (0, s2, -s2), w=3.6, h=2.9, col="green")]
+        groups = [(["pA"], "This plane passes through the centre, parallel to two opposite faces. It cuts the cube into two identical halves, each the mirror image of the other — so it is a plane of symmetry."),
+                  (["pA", "pB", "pC"], "There are three such planes, one parallel to each pair of opposite faces."),
+                  (["pD", "pE"], "Now a diagonal plane: it passes through two opposite vertical edges. Again the two halves are mirror images. There are two of these through the vertical edges."),
+                  (["pD", "pE", "pF", "pG", "pH", "pI"], "Doing the same through the other pairs of opposite edges gives six diagonal planes in all."),
+                  (["pA", "pB", "pC", "pD", "pE", "pF", "pG", "pH", "pI"], "So a cube has three plus six, that is nine planes of symmetry.")]
+        ans = "A cube has 9 planes of symmetry (3 parallel to the faces + 6 diagonal planes through opposite edges)."
+        board = [r"\text{parallel to faces: } 3", r"\text{through opposite edges: } 6", r"\text{total} = 3 + 6 = 9"]
+    elif kind in ("cuboid", "square_cuboid"):
+        sq = kind == "square_cuboid"
+        size = [2, 2, 3.2] if sq else [3.2, 2, 1.4]
+        solid = [{"id": "solid", "type": "box", "c": [0, 0, 0], "size": size, "color": "teal", "opacity": .35, "names": ["cuboid"]}]
+        planes = [P("pA", (1, 0, 0), w=2.6, h=3.8 if sq else 2.2), P("pB", (0, 1, 0), w=3.8, h=3.8 if sq else 2.2), P("pC", (0, 0, 1), w=3.8 if not sq else 2.8)]
+        groups = [(["pA"], "This plane through the centre, parallel to a pair of opposite faces, splits the cuboid into two mirror-image halves."),
+                  (["pA", "pB", "pC"], "There is one such plane for each pair of opposite faces: three in all.")]
+        if sq:
+            planes += [P("pD", (s2, s2, 0), w=3.2, h=3.8, col="orange"), P("pE", (s2, -s2, 0), w=3.2, h=3.8, col="orange")]
+            groups.append((["pA", "pB", "pC", "pD", "pE"], "Because the ends are squares, the two diagonal planes through opposite long edges are also planes of symmetry: five in all."))
+            ans = "A cuboid with square ends has 5 planes of symmetry (3 parallel to the faces + 2 diagonal)."
+            board = [r"\text{parallel to faces: } 3", r"\text{diagonal (square ends): } 2", r"\text{total} = 5"]
+        else:
+            groups.append((["pA", "pB", "pC"], "A diagonal plane does NOT work here: the faces are rectangles, so the two halves would not be mirror images. A cuboid has exactly three planes of symmetry."))
+            ans = "A cuboid (all edges different) has 3 planes of symmetry."
+            board = [r"\text{one per pair of opposite faces}", r"\text{diagonal planes: none (rectangles)}", r"\text{total} = 3"]
+    elif kind == "square_pyramid":
+        a, H = 1.2, 1.8
+        solid = [{"id": "solid", "type": "mesh", "c": [0, 0, -.6], "verts": [[-a, -a, 0], [a, -a, 0], [a, a, 0], [-a, a, 0], [0, 0, H]],
+                  "faces": [[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4], [3, 2, 1, 0]], "color": "teal", "opacity": .35, "names": ["pyramid"]}]
+        planes = [P("pA", (1, 0, 0), (0, 0, .3), w=3, h=2.6), P("pB", (0, 1, 0), (0, 0, .3), w=3, h=2.6),
+                  P("pC", (s2, s2, 0), (0, 0, .3), w=3.6, h=2.6, col="orange"), P("pD", (s2, -s2, 0), (0, 0, .3), w=3.6, h=2.6, col="orange")]
+        groups = [(["pA"], "This vertical plane passes through the apex and the midpoints of two opposite base edges. The two halves are mirror images."),
+                  (["pA", "pB"], "There are two such planes, one for each pair of opposite base edges."),
+                  (["pC", "pD"], "The vertical planes through the apex and opposite corners of the square base, along its diagonals, are planes of symmetry too."),
+                  (["pA", "pB", "pC", "pD"], "So a square pyramid has four planes of symmetry, all passing through the apex. The base is not one: the top and bottom differ.")]
+        ans = "A regular square pyramid has 4 planes of symmetry (all vertical, through the apex)."
+        board = [r"\text{through midpoints of opposite edges: } 2", r"\text{through opposite corners: } 2", r"\text{total} = 4"]
+    elif kind == "tri_prism":
+        r, Hh = 1.2, 1.4
+        V = [[r * math.cos(math.radians(90 + 120 * i)), r * math.sin(math.radians(90 + 120 * i)), z] for z in (-Hh, Hh) for i in range(3)]
+        solid = [{"id": "solid", "type": "mesh", "c": [0, 0, 0], "verts": V, "faces": [[0, 1, 2], [5, 4, 3], [0, 3, 4, 1], [1, 4, 5, 2], [2, 5, 3, 0]],
+                  "color": "teal", "opacity": .35, "names": ["prism"]}]
+        nv = [(math.cos(math.radians(120 * i)), math.sin(math.radians(120 * i)), 0) for i in range(3)]
+        planes = [P("pA", (0, 0, 1), w=3), P("pB", nv[0], w=3, h=3.4, col="orange"), P("pC", nv[1], w=3, h=3.4, col="orange"), P("pD", nv[2], w=3, h=3.4, col="orange")]
+        groups = [(["pA"], "The horizontal plane halfway up cuts the prism into two identical, mirror-image halves."),
+                  (["pB"], "A vertical plane through one long edge and the middle of the opposite face is also a plane of symmetry."),
+                  (["pB", "pC", "pD"], "The end is an equilateral triangle, which has three lines of symmetry, so there are three such vertical planes."),
+                  (["pA", "pB", "pC", "pD"], "Altogether, a prism with equilateral triangular ends has four planes of symmetry.")]
+        ans = "A right prism with equilateral-triangle ends has 4 planes of symmetry (1 horizontal + 3 vertical)."
+        board = [r"\text{horizontal (half-way): } 1", r"\text{vertical (lines of symmetry of the triangle): } 3", r"\text{total} = 4"]
+    elif kind == "tetrahedron":
+        V = [[1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1]]
+        solid = [{"id": "solid", "type": "mesh", "c": [0, 0, 0], "verts": V, "faces": [[0, 1, 2], [0, 3, 1], [0, 2, 3], [1, 3, 2]],
+                  "color": "teal", "opacity": .35, "names": ["tetrahedron"]}]
+        ids = []
+        for k, (i, j) in enumerate([(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)]):     # plane ⟂ edge ij, through the centre
+            n = [V[i][t] - V[j][t] for t in range(3)]; ln = math.sqrt(sum(x * x for x in n)); n = [x / ln for x in n]
+            ids.append(f"p{k}"); planes.append(P(f"p{k}", n, w=3.4, col="orange" if k else "blue"))
+        groups = [(["p0"], "This plane contains one edge of the tetrahedron and the midpoint of the opposite edge. The two halves are mirror images."),
+                  (ids, "A regular tetrahedron has six edges, and each gives one such plane: six planes of symmetry.")]
+        ans = "A regular tetrahedron has 6 planes of symmetry (one through each edge and the midpoint of the opposite edge)."
+        board = [r"\text{one plane per edge}", r"\text{edges} = 6", r"\text{total} = 6"]
+    else:                                                      # round solids: infinitely many
+        if kind == "sphere":
+            solid = [{"id": "solid", "type": "sphere", "c": [0, 0, 0], "r": 1.3, "color": "teal", "opacity": .35, "names": ["sphere"]}]
+        elif kind == "cylinder":
+            solid = [{"id": "solid", "type": "cylinder", "c": [0, 0, 0], "r": 1, "h": 2.6, "color": "teal", "opacity": .35, "names": ["cylinder"]}]
+        else:
+            solid = [{"id": "solid", "type": "cone", "c": [0, 0, 1.2], "axis": [0, 0, -1], "h": 2.4, "angle": 30, "double": False,
+                      "color": "teal", "opacity": .35, "names": ["cone"]}]
+        cz = 0 if kind != "cone" else 0
+        planes = [P("pA", (1, 0, 0), (0, 0, cz), w=3, h=3.2), P("pB", (s2, s2, 0), (0, 0, cz), w=3, h=3.2, col="orange"),
+                  P("pC", (0, 1, 0), (0, 0, cz), w=3, h=3.2, col="purple"), P("pD", (-s2, s2, 0), (0, 0, cz), w=3, h=3.2, col="green")]
+        if kind == "cylinder": planes.append(P("pH", (0, 0, 1), w=3, col="red"))
+        if kind == "sphere": planes.append(P("pH", (0, 0, 1), w=3, col="red"))
+        what = {"sphere": "through its centre", "cylinder": "containing its axis", "cone": "containing its axis (through the apex and the centre of the base)"}[kind]
+        groups = [(["pA"], f"This plane {what} cuts the {kind} into two mirror-image halves."),
+                  (["pB"], "Turn the plane a little about the axis: the halves are still mirror images."),
+                  (["pC", "pD"], "It works at every angle, so there are infinitely many such planes.")]
+        if kind == "cylinder":
+            groups.append((["pH"], "The cylinder also has one more: the horizontal plane halfway up, which swaps the top and the bottom."))
+            ans = "A cylinder has infinitely many planes of symmetry: every plane containing its axis, plus the horizontal plane through its middle."
+        elif kind == "sphere":
+            groups.append((["pA", "pB", "pC", "pD", "pH"], "For a sphere every plane through the centre works, in any direction."))
+            ans = "A sphere has infinitely many planes of symmetry: every plane through its centre."
+        else:
+            groups.append((["pA", "pB", "pC", "pD"], "A horizontal plane is NOT a plane of symmetry: the pointed top and the flat base differ."))
+            ans = "A right circular cone has infinitely many planes of symmetry: every plane containing its axis."
+        board = [r"\text{plane } " + {"sphere": r"\text{through the centre}", "cylinder": r"\supset \text{axis}", "cone": r"\supset \text{axis}"}[kind],
+                 r"\text{any angle} \Rightarrow \infty"] + ([r"+\;1 \text{ horizontal (middle)}"] if kind == "cylinder" else [])
+    name = {"cube": "cube", "cuboid": "cuboid", "square_cuboid": "cuboid", "square_pyramid": "square pyramid", "tri_prism": "triangular prism",
+            "tetrahedron": "regular tetrahedron", "sphere": "sphere", "cylinder": "cylinder", "cone": "cone"}[kind]
+    objs = solid + planes
+    allp = [p["id"] for p in planes]
+    steps = [{"say": f"Here is a {name}. A plane of symmetry cuts a solid into two halves that are exact mirror images of each other.",
+              "show": "solid", "sim": {"set": [{"id": "camera", "yaw": -35, "pitch": 22}]}}]
+    yaw = -35
+    for i, (ids, say) in enumerate(groups):
+        yaw += 40
+        ch = [{"id": p, "opacity": .55 if p in ids else 0} for p in allp] + [{"id": "camera", "yaw": yaw, "pitch": 24 if i % 2 else 16}]
+        steps.append({"say": say, "show": ids[-1], "sim": {"set": ch}})
+    steps.append({"say": "Final answer: " + ans, "show": "", "sim": {"set": [{"id": "camera", "yaw": yaw + 30, "pitch": 26}]}})
+    s3 = sanitize_scene3d({"scene3d": {"objects": objs, "camera": {"yaw": -35, "pitch": 22, "zoom": 1.05, "spin": 0},
+                                       "read": f"planes of symmetry of a {name}"}})
+    if not s3: return None
+    ids_ok = {o["id"] for o in s3["objects"]}
+    for st in steps: st["sim"] = {"set": _s3_set(st["sim"]["set"], ids_ok)}
+    explain = (f"**Given:** a {name}.\n\n**To find:** its planes of symmetry.\n\n**Idea:** a plane of symmetry divides the solid into two "
+               "congruent halves that are mirror images of each other.\n\n" +
+               "\n\n".join(f"**Step {i+1}:** {say}" for i, (_, say) in enumerate(groups)) + "\n\n**Answer:** " + ans)
+    return {"title": f"Planes of symmetry of a {name}", "kind": "sim", "board": board, "steps": steps, "answer": ans, "explain": explain,
+            "sim": {"model": "scene3d", "params": s3, "vectors": [], "facts": ans}}
+
 def exact_scene(query: str, language: str) -> dict | None:
     """Problems Zippy draws exactly itself. English narration only (other languages go to the AI, which translates)."""
     if language and not language.lower().startswith("en"): return None
-    for name, fn in (("step", auto_step), ("ladder", auto_ladder)):
+    for name, fn in (("step", auto_step), ("ladder", auto_ladder), ("symmetry", auto_symmetry)):
         try:
             sc = fn(query)
             if sc:
@@ -5137,13 +5272,13 @@ def make_scene(query: str, language: str, ctx: str = "", solution: str = "", exp
             sc = _make_scene(base_q + fix, language, ctx, solution, force=explicit and not good(best), prev=best, think="medium")
             if sc is None:
                 stale += 1
-                if stale >= 3: break
+                if stale >= 2: break
                 continue
         # 2. check it (skip when nothing changed)
         body = _scene_body(sc)
         if body == last_body:
             stale += 1
-            if stale >= 3: break
+            if stale >= 2: break
             continue
         last_body = body
         say("Checking every fact, label and direction…")
@@ -5165,8 +5300,8 @@ def make_scene(query: str, language: str, ctx: str = "", solution: str = "", exp
         if redo and redos < 2:                            # the AI judged it wrong at its core: design it again
             redos += 1; fresh = True; last_body = ""
             continue
-        if stale >= 3:
-            print("[scene] no progress for 3 rounds — stopping this pass")
+        if stale >= 2:
+            print("[scene] no progress for 2 rounds — stopping this pass")
             break
     if best is None: return None
     if not best_errs: return best
@@ -6346,8 +6481,8 @@ def image_status(jid: str):
 # ─────────────────────────────────────────────────────────────────────
 SCENE_JOBS: dict[str, dict] = {}
 
-JOB_ROUNDS = int(os.getenv("ANIM_JOB_ROUNDS", "6"))     # repair rounds per background run before pausing to save quota
-JOB_SECONDS = float(os.getenv("ANIM_JOB_SECONDS", "300"))
+JOB_ROUNDS = int(os.getenv("ANIM_JOB_ROUNDS", "4"))     # repair rounds per background run before pausing to save quota
+JOB_SECONDS = float(os.getenv("ANIM_JOB_SECONDS", "180"))
 
 def _run_scene_job(jid: str, query: str, lang: str, ctx: str, solution: str, explicit: bool, autoplay: bool,
                    seed: dict | None = None, seed_errs: list | None = None):
@@ -6566,7 +6701,7 @@ def chat(req: ChatRequest):
         if sol:
             return _out(sol, "Solved with careful reasoning.", [], study=True, steps=False)
     if visual:
-        sc = make_scene(scene_q, lang, study_ctx, explicit=explicit_anim, budget=75, max_rounds=2, give_best=True)
+        sc = make_scene(scene_q, lang, study_ctx, explicit=explicit_anim, budget=60, max_rounds=2, give_best=True)
         if sc and not sc.get("_errs"):
             if voice or explicit_anim: sc["autoplay"] = True
             return _out("", "Made a visual explanation.", [], scene=finish_scene(sc))
