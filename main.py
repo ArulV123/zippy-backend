@@ -2535,6 +2535,10 @@ def scene_wanted(q: str) -> bool:
     if auto_element(q) and (TEACH_RE.search(q) or VIS_ASK_RE.search(q) or re.search(
             r"\b(structure|configuration|distribution|shells?|arrangement|electrons?|model|diagram|show|draw|valenc\w*|orbitals?)\b", q, re.I)):
         return True                                                    # the atom of an element: its exact shells and configuration
+    if re.search(r"\b(show|draw|positions?|pos|arrangement|shape|structure|geometry|bond angles?|lone pairs?|hybridi[sz]\w*|vsepr|"
+                 r"3d|model|visuali[sz]e|bonds?|atoms?)\b", q, re.I) and \
+            any(_formula_from_lower(t.lower()) for t in re.findall(r"(?<![\w])(?:[A-Z][a-z]?\d{0,2}){2,4}(?:\^?\d?[+\-])?(?![\w])", q)):
+        return True                                                    # a small molecule (CH4, NH3, H2O …): its 3D shape, bonds and angles
     if NOT_MATH_RE.search(re.sub(r"\b(unit|daniell|galvanic|voltaic|electrochemical|electrolytic|fuel|dry|solar|concentration|primary|secondary|"
                                  r"leclanche|mercury|lead[- ]acid|photo ?electric|photovoltaic) cells?\b", " ", q, flags=re.I)): return False
     if re.search(r"\b(" + _ATOM_RE + "|" + _MO_RE + "|" + _WAVE_RE + r")\b", q, re.I) and (TEACH_RE.search(q) or VIS_ASK_RE.search(q) or SOLVE_RE.search(q) or
@@ -3113,6 +3117,7 @@ def sanitize_molecule(md) -> dict | None:
     for m in (mols if isinstance(mols, list) else [mols])[:3]:
         f = m.get("formula") if isinstance(m, dict) else m
         f = re.sub(r"[^A-Za-z0-9+\-^ ()⁺⁻₀-₉⁰¹²³⁴⁵⁶⁷⁸⁹]", "", str(f or ""))[:16].strip()
+        if f and f.islower(): f = _formula_from_lower(f) or f
         if f and re.match(r"^[A-Z]", f): clean.append(f)
     # organic compounds — by name, or SMILES — become whole molecules
     items = []
@@ -3352,6 +3357,30 @@ def element_facts(Z: int, q: int = 0) -> str:
     if q == 0: out.append(f"{c['block']}-block, period {c['period']}" + (f", group {c['group']}" if c["group"] else ""))
     if c["exception"]: out.append(f"EXCEPTION to the Aufbau order: {EL_WHY.get(Z, 'its real ground state is measured to be this')}")
     return "; ".join(out)
+
+_LC_FORMULA = re.compile(r"(?<![\w.])([a-z]{1,3}\d*(?:[a-z]{1,3}\d*){1,5})(?![\w.])")
+def _formula_from_lower(tok: str) -> str | None:
+    """'ch4' → 'CH4', 'pcl5' → 'PCl5', 'xef4' → 'XeF4', 'h2so4' → 'H2SO4' — only when every letter makes a real element."""
+    syms = set(EL_SYM[1:])
+    def go(i):
+        if i == len(tok): return []
+        for n in (1, 2):                                  # one-letter symbols first: 'co2' is CO2, not Co2
+            s = tok[i:i + n].capitalize()
+            if len(tok[i:i + n]) == n and tok[i:i + n].isalpha() and s in syms:
+                j = i + n
+                while j < len(tok) and tok[j].isdigit(): j += 1
+                rest = go(j)
+                if rest is not None: return [(s, tok[i + n:j])] + rest
+        return None
+    parts = go(0)
+    if not parts or len({p_[0] for p_ in parts}) < 2 or not any(p_[1] for p_ in parts): return None
+    return "".join(a + b for a, b in parts)
+
+def fix_formula_case(q: str) -> str:
+    """People type formulas in lower case ('shape of ch4', 'bond angle in nh3'). Write them properly so the chemistry tools
+    recognise them. Left alone when the text is about chapters, pages or files ('ch4' may mean chapter 4 there)."""
+    if re.search(r"\b(chapters?|book|pdf|notes|page|lesson|unit|exercise|textbook|syllabus|ncert)\b", q, re.I): return q
+    return _LC_FORMULA.sub(lambda mm: _formula_from_lower(mm.group(1)) or mm.group(1), q)
 
 def auto_element(q: str) -> dict | None:
     """The atom of a named element: built exactly (shells, configuration, orbital boxes) — the AI only writes the words."""
@@ -4396,15 +4425,363 @@ def auto_step(q: str) -> dict | None:
             "answer": fmin_txt + (num.split("(")[0] if num else "") + ("; μ₂ ≥ √(h/(2R − h))" if top else ""),
             "explain": explain, "sim": {"model": "canvas", "params": cv, "vectors": [], "facts": facts}}
 
+# ── LADDERS — drawn exactly: the foot ON the floor, the top ON the wall, every length and angle to scale ──
+_LAD_N = r"(\d+(?:\.\d+)?)"
+_LAD_U = r"\s*(m|cm|ft|feet|foot|metres?|meters?)\b"
+_LAD_DEG = r"\s*(?:°|º|degrees?\b|deg\b)"
+
+def _lad_find(pats, q):
+    for p in pats:
+        m = re.search(p, q, re.I)
+        if m:
+            try:
+                v = float(m.group(1)); u = (m.group(2) if m.lastindex and m.lastindex >= 2 else "") or ""
+                u = u.lower()
+                return v, ("cm" if u == "cm" else "ft" if u in ("ft", "feet", "foot") else "m" if u else "")
+            except Exception: continue
+    return None, ""
+
+def auto_ladder(q: str) -> dict | None:
+    """A ladder against a wall: heights and distances (trigonometry), a ladder that slips (two positions), a ladder sliding
+    down (related rates) and a uniform ladder on the point of slipping (friction). Everything is worked out and drawn exactly."""
+    if not re.search(r"\bladders?\b", q, re.I) or not re.search(r"\b(wall|building|house|window|vertical)\b", q, re.I): return None
+    if re.search(r"\b(other side|opposite|street|road|two windows|both (walls|sides)|non[- ]?uniform|not uniform|centre of (gravity|mass) (is )?at|"
+                 r"man|person|boy|girl|painter|worker|climb\w*|load|weight of \d+\s*kg (is )?(placed|hung|at))\b", q, re.I):
+        return None                                                    # set-ups this model doesn't draw: the AI handles them
+    N, U = _LAD_N, _LAD_U
+    L, uL = _lad_find([N + U + r"\s*(?:long|-long)?\s*ladder", r"ladder\s+(?:of\s+)?length\s*(?:of\s+|=\s*)?" + N + U,
+                       r"length of (?:the\s+)?ladder\s*(?:is|=|of)?\s*" + N + U, r"ladder\s+(?:which\s+is\s+|is\s+|that\s+is\s+)?" + N + U + r"\s*long",
+                       r"ladder\s+of\s+" + N + U], q)
+    d, ud = _lad_find([r"foot\s+(?:of\s+(?:the\s+)?ladder\s+)?(?:is\s+)?(?:placed\s+|kept\s+)?(?:at\s+)?(?:a\s+)?(?:distance\s+of\s+)?" + N + U + r"\s*(?:away\s+)?from",
+                       r"distance\s+of\s+" + N + U + r"\s*from\s+(?:the\s+)?(?:foot\s+of\s+the\s+|base\s+of\s+the\s+)?(?:wall|building|house)",
+                       N + U + r"\s*(?:away\s+)?from\s+(?:the\s+)?(?:foot\s+of\s+the\s+|base\s+of\s+the\s+)?(?:wall|building|house)"], q)
+    h, uh = _lad_find([r"(?:reach(?:es)?|touch(?:es)?|to reach)\s+(?:a\s+|the\s+)?(?:window|point|top)?\s*(?:of\s+the\s+wall\s+)?(?:which is\s+|at\s+)?(?:a\s+)?(?:height\s+of\s+)?" + N + U,
+                       r"height\s+of\s+" + N + U, N + U + r"\s*(?:high|above the (?:ground|floor)|up the wall)"], q)
+    th = None
+    m = re.search(N + _LAD_DEG + r"(.{0,40})", q, re.I) or re.search(r"\b(?:angle|inclined|inclination)\D{0,25}" + N + r"(?:\s*(?:°|º|degrees?|deg))?(.{0,40})", q, re.I)
+    if m:
+        th = float(m.group(1)); ctx_ = (m.group(2) or "") + q[max(0, m.start() - 30):m.start()]
+        if re.search(r"\b(wall|vertical)\b", m.group(2) or "", re.I): th = 90 - th            # angle with the wall → with the ground
+        if not (0 < th < 90): th = None
+    unit = uL or ud or uh or "m"
+    rates = bool(re.search(r"\b(rate|how fast|speed|per second|velocity)\b|/\s*s(ec)?\b", q, re.I)) and \
+            bool(re.search(r"\b(slid\w*|slip\w*|pulled|moves?|moving|away)\b", q, re.I))
+    statics = not rates and bool(re.search(r"\b(friction|coefficient|μ|mu|smooth|rough|slip\w*|equilibrium|limiting|reaction|on the point of)\b", q, re.I))
+    fmt = lambda v: _fmt(v, 2)
+    FL, WX = 340.0, 500.0
+    r1 = lambda v: round(v, 1)
+
+    # ---------- the picture (shared): positions given as (horizontal distance, height) in the question's units ----------
+    def layout(positions):
+        mx = max(p[0] for p in positions); my = max(p[1] for p in positions)
+        return min(400.0 / mx, 270.0 / my)
+    def geo(dx, hy, s):
+        F = (WX - dx * s, FL); T = (WX, FL - hy * s)
+        ux, uy = T[0] - F[0], T[1] - F[1]; ln = math.hypot(ux, uy) or 1; ux, uy = ux / ln, uy / ln
+        nx, ny = -uy, ux                                               # unit normal (screen)
+        g = {"F": F, "T": T, "u": (ux, uy), "n": (nx, ny), "ln": ln}
+        for nm, off in (("rA", 5.0), ("rB", -5.0)):                    # two rails, each cut exactly at the floor and the wall
+            ax, ay = F[0] + nx * off, F[1] + ny * off
+            tf = (FL - ay) / uy if abs(uy) > 1e-9 else 0; tw = (WX - ax) / ux if abs(ux) > 1e-9 else ln
+            g[nm] = (ax + ux * tf, ay + uy * tf, ax + ux * tw, ay + uy * tw)
+        g["rungs"] = []
+        for i in range(1, 7):
+            px, py = F[0] + ux * ln * i / 7, F[1] + uy * ln * i / 7
+            g["rungs"].append((px + nx * 5, py + ny * 5, px - nx * 5, py - ny * 5))
+        return g
+    def ladder_set(g, dx, hy, show_dims=True):
+        F, T = g["F"], g["T"]; th_ = math.degrees(math.atan2(hy, dx))
+        ch = [{"id": "railA", "x": r1(g["rA"][0]), "y": r1(g["rA"][1]), "x2": r1(g["rA"][2]), "y2": r1(g["rA"][3])},
+              {"id": "railB", "x": r1(g["rB"][0]), "y": r1(g["rB"][1]), "x2": r1(g["rB"][2]), "y2": r1(g["rB"][3])}]
+        for i, rg in enumerate(g["rungs"]):
+            ch.append({"id": f"rung{i+1}", "x": r1(rg[0]), "y": r1(rg[1]), "x2": r1(rg[2]), "y2": r1(rg[3])})
+        ch += [{"id": "A", "x": r1(F[0]), "y": r1(F[1])}, {"id": "Al", "x": r1(F[0] - 4), "y": r1(F[1] + 22)},
+               {"id": "B", "x": r1(T[0]), "y": r1(T[1])}, {"id": "Bl", "x": r1(T[0] - 14), "y": r1(T[1] - 6)},
+               {"id": "ang", "x": r1(F[0]), "y": r1(F[1]), "a1": round(-th_, 2), "a2": 0},
+               {"id": "dlab", "x": r1((F[0] + WX) / 2), "y": FL + 22},
+               {"id": "hlab", "x": WX + 26, "y": r1((FL + T[1]) / 2)},
+               {"id": "Llab", "x": r1((F[0] + T[0]) / 2 - g["n"][0] * 16), "y": r1((F[1] + T[1]) / 2 - g["n"][1] * 16 - 4)},
+               {"id": "hdim", "x": WX + 12, "y": FL, "x2": WX + 12, "y2": r1(T[1])},
+               {"id": "ddim", "x": r1(F[0]), "y": FL + 8, "x2": WX, "y2": FL + 8}]
+        return ch
+    def base_objs(g, dx, hy, L_, th_, labels):
+        F, T = g["F"], g["T"]
+        o = [{"id": "floor", "type": "line", "x": 20, "y": FL, "x2": WX, "y2": FL, "color": "gray", "names": ["ground", "floor"]},
+             {"id": "wall", "type": "rect", "x": WX, "y": 40, "w": 10, "h": FL - 40, "fill": "gray", "color": "gray", "names": ["wall"]},
+             {"id": "railA", "type": "line", "x": r1(g["rA"][0]), "y": r1(g["rA"][1]), "x2": r1(g["rA"][2]), "y2": r1(g["rA"][3]), "color": "brown",
+              "names": ["ladder"]},
+             {"id": "railB", "type": "line", "x": r1(g["rB"][0]), "y": r1(g["rB"][1]), "x2": r1(g["rB"][2]), "y2": r1(g["rB"][3]), "color": "brown"}]
+        for i, rg in enumerate(g["rungs"]):
+            o.append({"id": f"rung{i+1}", "type": "line", "x": r1(rg[0]), "y": r1(rg[1]), "x2": r1(rg[2]), "y2": r1(rg[3]), "color": "brown"})
+        o += [{"id": "A", "type": "dot", "x": r1(F[0]), "y": FL, "color": "red", "names": ["foot of the ladder", "foot", "bottom"]},
+              {"id": "Al", "type": "text", "x": r1(F[0] - 4), "y": FL + 22, "text": "A", "size": 14},
+              {"id": "B", "type": "dot", "x": WX, "y": r1(T[1]), "color": "red", "names": ["top of the ladder", "top"]},
+              {"id": "Bl", "type": "text", "x": WX - 14, "y": r1(T[1] - 6), "text": "B", "size": 14},
+              {"id": "C", "type": "dot", "x": WX, "y": FL, "color": "black", "names": ["foot of the wall", "right angle"]},
+              {"id": "Cl", "type": "text", "x": WX + 20, "y": FL + 20, "text": "C", "size": 14},
+              {"id": "ang", "type": "arc", "x": r1(F[0]), "y": FL, "r": 34, "a1": round(-th_, 2), "a2": 0, "label": "θ", "color": "orange",
+               "names": ["angle", "theta", "inclination"]},
+              {"id": "hdim", "type": "line", "x": WX + 12, "y": FL, "x2": WX + 12, "y2": r1(T[1]), "dash": True, "color": "blue", "opacity": 0,
+               "names": ["height", "AB height", "BC"]},
+              {"id": "ddim", "type": "line", "x": r1(F[0]), "y": FL + 8, "x2": WX, "y2": FL + 8, "dash": True, "color": "green", "opacity": 0,
+               "names": ["distance from the wall", "AC", "base"]},
+              {"id": "dlab", "type": "text", "x": r1((F[0] + WX) / 2), "y": FL + 22, "text": labels["d"], "size": 13, "color": "green", "opacity": 0},
+              {"id": "hlab", "type": "text", "x": WX + 26, "y": r1((FL + T[1]) / 2), "text": labels["h"], "size": 13, "color": "blue",
+               "anchor": "start", "opacity": 0},
+              {"id": "Llab", "type": "text", "x": r1((F[0] + T[0]) / 2 - g["n"][0] * 16), "y": r1((F[1] + T[1]) / 2 - g["n"][1] * 16 - 4),
+               "text": labels["L"], "size": 13, "color": "brown", "anchor": "end"}]
+        return o
+    def pack(title, objs, steps, board, answer, explain, facts, read):
+        cv = sanitize_canvas({"canvas": {"objects": objs, "read": read}})
+        if not cv: return None
+        ids = {o["id"] for o in cv["objects"]}
+        out_steps = []
+        for st in steps:
+            o_ = {"say": st["say"], "show": st.get("show", "") if st.get("show", "") in ids or re.match(r"^L\d+$", st.get("show", "")) else ""}
+            ch = [c for c in (st.get("set") or []) if c.get("id") in ids]
+            if ch: o_["sim"] = {"set": ch}
+            out_steps.append(o_)
+        return {"title": title, "kind": "sim", "board": board, "steps": out_steps, "answer": answer, "explain": explain,
+                "sim": {"model": "canvas", "params": cv, "vectors": [], "facts": facts}}
+    un = {"m": "metres", "cm": "centimetres", "ft": "feet"}.get(unit, unit)
+
+    # ---------- 1. sliding ladder: related rates ----------
+    if rates:
+        if not L: return None
+        sp = [(float(mm.group(1)), mm.start(), mm.group(2).lower()) for mm in
+              re.finditer(r"(\d+(?:\.\d+)?)\s*(m|cm|ft|feet|metres?|meters?)\s*(?:/|per)\s*(?:s|sec|second)\b", q, re.I)]
+        if not sp: return None
+        v, pos, vu = sp[0]; before = q[max(0, pos - 90):pos].lower()
+        vu = "cm" if vu == "cm" else "ft" if vu in ("ft", "feet") else "m"
+        vun = {"m": "metres", "cm": "centimetres", "ft": "feet"}[vu]
+        lt = max([mm.end() for mm in re.finditer(r"\b(top|upper end)\b", before)] or [-1])
+        lf = max([mm.end() for mm in re.finditer(r"\b(foot|bottom|base|lower end|pulled|pushed)\b", before)] or [-1])
+        foot_speed = lf >= lt
+        xs, _ = _lad_find([r"(?:foot|bottom|base|lower end)\s+(?:of\s+(?:the\s+)?ladder\s+)?is\s+" + N + U, r"when\D{0,40}?" + N + U + r"\s*(?:away\s+)?from\s+(?:the\s+)?wall"], q)
+        ys, _ = _lad_find([r"(?:top|upper end)\s+(?:of\s+(?:the\s+)?ladder\s+)?is\s+" + N + U, r"when\D{0,40}?" + N + U + r"\s*(?:above|from|high)"], q)
+        if xs and xs < L: ys = math.sqrt(L * L - xs * xs)
+        elif ys and ys < L: xs = math.sqrt(L * L - ys * ys)
+        else: return None
+        if foot_speed: vx, vy = v, -xs / ys * v
+        else: vy, vx = -v, ys / xs * v
+        x0 = max(0.2 * L, xs * 0.55); y0 = math.sqrt(L * L - x0 * x0)
+        s = layout([(x0, y0), (xs, ys), (min(0.97 * L, xs * 1.25), math.sqrt(max(0.0, L * L - min(0.97 * L, xs * 1.25) ** 2)))])
+        g0 = geo(x0, y0, s); g1 = geo(xs, ys, s)
+        x2 = min(0.97 * L, xs * 1.25); y2 = math.sqrt(L * L - x2 * x2); g2 = geo(x2, y2, s)
+        objs = base_objs(g0, x0, y0, L, 0, {"d": f"x = {fmt(xs)} {unit}", "h": f"y = {fmt(ys)} {unit}", "L": f"{fmt(L)} {unit}"})
+        th0 = math.degrees(math.atan2(y0, x0))
+        for o in objs:
+            if o["id"] == "ang": o["a1"] = round(-th0, 2)
+        F1, T1 = g1["F"], g1["T"]
+        objs += [{"id": "vf", "type": "arrow", "x": r1(F1[0]), "y": FL - 14, "x2": r1(F1[0] - 60), "y2": FL - 14, "color": "green",
+                  "label": f"dx/dt = {fmt(vx)} {vu}/s", "opacity": 0, "names": ["velocity of the foot", "dx by dt", "foot's speed"]},
+                 {"id": "vt", "type": "arrow", "x": WX - 18, "y": r1(T1[1]), "x2": WX - 18, "y2": r1(T1[1] + 60), "color": "red",
+                  "label": f"dy/dt = {fmt(abs(vy))} {vu}/s ↓", "opacity": 0, "names": ["velocity of the top", "dy by dt", "top's speed"]}]
+        st = [
+            {"say": f"A ladder {fmt(L)} {un} long leans against a wall. Its foot is on the floor at A and its top touches the wall at B. "
+                    "Let x be the foot's distance from the wall and y the height of the top.", "show": "railA"},
+            {"say": "Whatever happens, the ladder's length stays the same, so the right triangle always obeys Pythagoras: "
+                    f"x squared plus y squared equals {fmt(L)} squared.", "show": "L1", "set": [{"id": "hdim", "opacity": 1}, {"id": "ddim", "opacity": 1}]},
+            {"say": "Watch the ladder slide: as the foot moves away from the wall, the top slides down the wall.", "show": "A",
+             "set": ladder_set(g1, xs, ys)},
+            {"say": "Differentiate with respect to time: two x dx by dt plus two y dy by dt equals zero, so dy by dt equals minus x over y, times dx by dt.",
+             "show": "L2", "set": [{"id": "dlab", "opacity": 1}, {"id": "hlab", "opacity": 1}]},
+            {"say": f"At this instant x is {fmt(xs)} {un} and y is the square root of {fmt(L)} squared minus {fmt(xs)} squared, which is {fmt(ys)} {un}.",
+             "show": "hlab"},
+            {"say": (f"The foot moves away at {fmt(vx)} {vun} per second" if foot_speed else f"The top slides down at {fmt(abs(vy))} {vun} per second") +
+                    ", shown by this arrow.", "show": "vf" if foot_speed else "vt", "set": [{"id": "vf" if foot_speed else "vt", "opacity": 1}]},
+            {"say": (f"So the top slides down at {fmt(abs(vy))} {vun} per second." if foot_speed else
+                     f"So the foot moves away from the wall at {fmt(vx)} {vun} per second.") +
+                    " The minus sign in dy by dt just means the height is decreasing.", "show": "vt" if foot_speed else "vf",
+             "set": [{"id": "vt" if foot_speed else "vf", "opacity": 1}]},
+            {"say": "As the foot keeps moving, the top falls faster and faster, because y gets small.", "show": "B",
+             "set": ladder_set(g2, x2, y2) + [{"id": "vf", "opacity": 0}, {"id": "vt", "opacity": 0}, {"id": "dlab", "opacity": 0}, {"id": "hlab", "opacity": 0}]},
+        ]
+        board = [f"x^2 + y^2 = {fmt(L)}^2", r"2x\frac{dx}{dt} + 2y\frac{dy}{dt} = 0 \;\Rightarrow\; \frac{dy}{dt} = -\frac{x}{y}\frac{dx}{dt}",
+                 f"x = {fmt(xs)},\\; y = \\sqrt{{{fmt(L)}^2 - {fmt(xs)}^2}} = {fmt(ys)}",
+                 (f"\\frac{{dy}}{{dt}} = -\\frac{{{fmt(xs)}}}{{{fmt(ys)}}}\\times {fmt(vx)} = {fmt(vy)}\\,\\text{{{vu}/s}}" if foot_speed else
+                  f"\\frac{{dx}}{{dt}} = -\\frac{{{fmt(ys)}}}{{{fmt(xs)}}}\\times({fmt(vy)}) = {fmt(vx)}\\,\\text{{{vu}/s}}")]
+        ans = (f"The top slides down at {fmt(abs(vy))} {vu}/s (dy/dt = {fmt(vy)} {vu}/s)" if foot_speed else
+               f"The foot moves away at {fmt(vx)} {vu}/s (dx/dt = {fmt(vx)} {vu}/s)")
+        explain = (f"**Given:** ladder length {fmt(L)} {unit}; " + (f"foot moves away at {fmt(vx)} {vu}/s" if foot_speed else f"top slides down at {fmt(abs(vy))} {vu}/s") +
+                   f"; at the instant x = {fmt(xs)} {unit}.\n\n**To find:** " + ("how fast the top slides down." if foot_speed else "how fast the foot moves.") +
+                   f"\n\n**Step 1 — Pythagoras** (the length never changes):\n\n$$x^2 + y^2 = {fmt(L)}^2$$\n\n"
+                   "**Step 2 — Differentiate with respect to time:**\n\n$$2x\\frac{dx}{dt} + 2y\\frac{dy}{dt} = 0$$\n\n"
+                   f"**Step 3 — Height at that instant:**\n\n$$y = \\sqrt{{{fmt(L)}^2 - {fmt(xs)}^2}} = {fmt(ys)}\\ \\text{{{unit}}}$$\n\n"
+                   "**Step 4 — Substitute:**\n\n$$" + board[3] + "$$\n\n**Answer:** " + ans + ".")
+        return pack("Sliding ladder — related rates", objs, st, board, ans, explain, ans, "ladder sliding down a wall: x² + y² = L²")
+
+    # ---------- 2. uniform ladder about to slip: friction ----------
+    if statics:
+        mus = [float(x) for x in re.findall(r"(?:coefficient of (?:static |limiting )?friction|μ\s*[₁₂12]?|\bmu\s*[12]?)\D{0,40}?(\d*\.\d+|\d+(?:/\d+)?)", q, re.I)
+               if "/" not in x] + [float(a) / float(b) for a, b in re.findall(r"(?:friction|μ|\bmu)\D{0,40}?(\d+)\s*/\s*(\d+)", q, re.I) if float(b)]
+        wall_rough = bool(re.search(r"\b(rough wall|wall is rough|both (the )?(wall|surfaces?) (and|are)|μ\s*[₂2]|\bmu\s*2|between the ladder and the wall\D{0,30}\d)", q, re.I)) \
+                     and not re.search(r"\bsmooth (vertical )?wall|wall is smooth\b", q, re.I)
+        mu1 = mus[0] if mus else None; mu2 = mus[1] if wall_rough and len(mus) > 1 else 0.0
+        if mu1 is not None and not (0 < mu1 < 5): return None
+        if mu1 is None and th is None: return None
+        need_mu = 1 / (2 * math.tan(math.radians(th))) if th else None
+        if mu1 is not None:
+            thmin = math.degrees(math.atan((1 - mu1 * mu2) / (2 * mu1))) if mu1 * mu2 < 1 else 0.0
+        else: thmin = th
+        show_th = th if th else max(thmin, 5)
+        Lr = L or 1.0
+        dx, hy = Lr * math.cos(math.radians(show_th)), Lr * math.sin(math.radians(show_th))
+        s = layout([(dx, hy)]); g = geo(dx, hy, s)
+        Ltxt = f"{fmt(L)} {unit}" if L else "L"
+        objs = base_objs(g, dx, hy, Lr, show_th, {"d": "", "h": "", "L": Ltxt + " (uniform)"})
+        F, T = g["F"], g["T"]; G = ((F[0] + T[0]) / 2, (F[1] + T[1]) / 2)
+        mass = _qnum(r"(?:mass|weigh\w*)\s*(?:of\s*)?(\d+(?:\.\d+)?)\s*(kg)\b", q)
+        Wt = f"W = {fmt(mass * 9.8)} N" if mass else "W"
+        objs += [{"id": "G", "type": "dot", "x": r1(G[0]), "y": r1(G[1]), "color": "black", "names": ["centre of gravity", "middle", "midpoint"]},
+                 {"id": "W", "type": "arrow", "x": r1(G[0]), "y": r1(G[1]), "x2": r1(G[0]), "y2": r1(G[1] + 70), "color": "orange", "label": Wt,
+                  "opacity": 0, "names": ["weight", "W", "gravity"]},
+                 {"id": "R1", "type": "arrow", "x": r1(F[0]), "y": FL, "x2": r1(F[0]), "y2": FL - 80, "color": "purple", "label": "R",
+                  "opacity": 0, "names": ["normal reaction of the floor", "R", "floor's reaction"]},
+                 {"id": "f1", "type": "arrow", "x": r1(F[0]), "y": FL - 3, "x2": r1(F[0] + 60), "y2": FL - 3, "color": "red", "label": "f = μR",
+                  "opacity": 0, "names": ["friction", "friction at the floor", "f"]},
+                 {"id": "S", "type": "arrow", "x": WX, "y": r1(T[1] + 4), "x2": WX - 70, "y2": r1(T[1] + 4), "color": "teal", "label": "S",
+                  "opacity": 0, "names": ["reaction of the wall", "S", "wall's push", "normal reaction of the wall"]}]
+        if wall_rough:
+            objs.append({"id": "f2", "type": "arrow", "x": WX - 8, "y": r1(T[1]), "x2": WX - 8, "y2": r1(T[1] - 55), "color": "red", "label": "μ′S",
+                         "opacity": 0, "names": ["friction at the wall"]})
+        st = [{"say": f"A uniform ladder{' ' + fmt(L) + ' ' + un + ' long' if L else ''} rests with its foot A on the rough floor and its top B against "
+                      f"the {'rough' if wall_rough else 'smooth'} wall, at angle theta to the floor.", "show": "railA"},
+              {"say": "Its weight W acts at the middle, G, because the ladder is uniform.", "show": "W", "set": [{"id": "W", "opacity": 1}]},
+              {"say": "The floor pushes up with the normal reaction R.", "show": "R1", "set": [{"id": "R1", "opacity": 1}]},
+              {"say": "The wall pushes the ladder away from it with S" + (", and friction at the wall acts upward" if wall_rough else
+                      "; a smooth wall gives no friction") + ".", "show": "S", "set": [{"id": "S", "opacity": 1}] + ([{"id": "f2", "opacity": 1}] if wall_rough else [])},
+              {"say": "The foot tends to slide away from the wall, so friction at the floor points towards the wall. On the point of slipping it is "
+                      "limiting: f equals mu R.", "show": "f1", "set": [{"id": "f1", "opacity": 1}]},
+              {"say": ("Resolving: vertically R equals W, horizontally f equals S." if not wall_rough else
+                       "Resolving: vertically R plus mu prime S equals W, horizontally mu R equals S."), "show": "L1"},
+              {"say": "Take moments about the foot A, so R and f drop out: S times L sine theta equals W times L over two cos theta.", "show": "L2"},
+              {"say": (f"So tan theta equals one over two mu" if not wall_rough else "So tan theta equals one minus mu mu prime, over two mu") +
+                      (f", which gives theta equals {fmt(thmin)} degrees: the least angle at which the ladder can stand." if mu1 is not None else
+                       f". At theta equals {fmt(th)} degrees, mu must be at least {fmt(need_mu)}."), "show": "ang"}]
+        board = (["R = W,\\quad f = S" if not wall_rough else "R + \\mu' S = W,\\quad \\mu R = S",
+                  "S\\,L\\sin\\theta = W\\,\\tfrac{L}{2}\\cos\\theta"] +
+                 (["\\tan\\theta = \\dfrac{1}{2\\mu}" if not wall_rough else "\\tan\\theta = \\dfrac{1-\\mu\\mu'}{2\\mu}"]))
+        if mu1 is not None:
+            board.append((f"\\tan\\theta_{{min}} = \\dfrac{{1}}{{2\\times{fmt(mu1)}}}" if not wall_rough else
+                          f"\\tan\\theta_{{min}} = \\dfrac{{1-{fmt(mu1)}\\times{fmt(mu2)}}}{{2\\times{fmt(mu1)}}}") + f" \\Rightarrow \\theta_{{min}} = {fmt(thmin)}^\\circ")
+            ans = f"θ_min = {fmt(thmin)}° (tan θ = {'1/(2μ)' if not wall_rough else '(1 − μμ′)/(2μ)'})"
+            if th: ans += f"; at {fmt(th)}° the ladder {'stays in equilibrium' if th >= thmin - 1e-9 else 'slips'}"
+        else:
+            board.append(f"\\mu_{{min}} = \\dfrac{{1}}{{2\\tan {fmt(th)}^\\circ}} = {fmt(need_mu)}")
+            ans = f"μ_min = 1/(2 tan θ) = {fmt(need_mu)}"
+        if mass: board.insert(0, f"W = mg = {fmt(mass)}\\times 9.8 = {fmt(mass * 9.8)}\\,\\text{{N}}")
+        explain = ("**Given:** a uniform ladder, rough floor" + (f" (μ = {fmt(mu1)})" if mu1 is not None else "") +
+                   (f", rough wall (μ′ = {fmt(mu2)})" if wall_rough else ", smooth wall") + (f", angle {fmt(th)}°" if th else "") + ".\n\n"
+                   "**Step 1 — Forces:** weight W at the middle, R and friction f at the floor (towards the wall), S from the wall.\n\n"
+                   "**Step 2 — Resolve:**\n\n$$" + board[1 if mass else 0] + "$$\n\n"
+                   "**Step 3 — Moments about the foot:**\n\n$$S\\,L\\sin\\theta = W\\,\\tfrac{L}{2}\\cos\\theta$$\n\n"
+                   "**Step 4 — Limiting friction gives:**\n\n$$" + board[-1] + "$$\n\n**Answer:** " + ans + ".")
+        return pack("Ladder against a wall — limiting friction", objs, st, board, ans, explain, ans, "uniform ladder about to slip")
+
+    # ---------- 3. heights and distances (trigonometry), with an optional slip to a second position ----------
+    known = {k: v for k, v in (("L", L), ("d", d), ("h", h), ("th", th)) if v}
+    if len(known) < 2: return None
+    try:
+        if L and th: d, h = L * math.cos(math.radians(th)), L * math.sin(math.radians(th))
+        elif L and d and d < L: h = math.sqrt(L * L - d * d); th = math.degrees(math.acos(d / L))
+        elif L and h and h < L: d = math.sqrt(L * L - h * h); th = math.degrees(math.asin(h / L))
+        elif d and h: L = math.hypot(d, h); th = math.degrees(math.atan2(h, d))
+        elif th and d: L = d / math.cos(math.radians(th)); h = d * math.tan(math.radians(th))
+        elif th and h: L = h / math.sin(math.radians(th)); d = h / math.tan(math.radians(th))
+        else: return None
+    except Exception: return None
+    find_ = [w for w, rx in (("h", r"\b(height|how high|reach)"), ("d", r"\b(distance|how far|foot)"), ("L", r"\b(length|how long)"),
+                             ("th", r"\b(angle|inclination)")) if re.search(rx, q, re.I) and w not in known] or [w for w in ("h", "d", "L", "th") if w not in known][:1]
+    # a slip: "the top slides down 1 m" / "the foot slides 2 m further"
+    st_top, _ = _lad_find([r"top\s+(?:of\s+(?:the\s+)?ladder\s+)?(?:slides?|slips?|moves?|comes?)\s+down\s+(?:by\s+|through\s+)?" + N + U], q)
+    st_foot, _ = _lad_find([r"foot\s+(?:of\s+(?:the\s+)?ladder\s+)?(?:slides?|slips?|moves?|is pulled)\s+(?:away|out|further|back)?\s*(?:from the wall\s*)?(?:by\s+|through\s+)?" + N + U], q)
+    pos2 = None
+    if st_top and st_top < h: h2 = h - st_top; d2 = math.sqrt(L * L - h2 * h2); pos2 = (d2, h2, "top", st_top, d2 - d)
+    elif st_foot and d + st_foot < L: d2 = d + st_foot; h2 = math.sqrt(L * L - d2 * d2); pos2 = (d2, h2, "foot", st_foot, h - h2)
+    s = layout([(d, h)] + ([pos2[:2]] if pos2 else []))
+    g = geo(d, h, s)
+    lab = lambda k, v: (f"{fmt(v)}°" if k == "th" else f"{fmt(v)} {unit}")
+    objs = base_objs(g, d, h, L, th, {"d": f"AC = {lab('d', d)}", "h": f"BC = {lab('h', h)}", "L": f"AB = {lab('L', L)}"})
+    nm = {"L": "the ladder's length AB", "d": "the distance of its foot from the wall, AC", "h": "the height it reaches, BC", "th": "the angle theta with the ground"}
+    say_val = lambda k, v: f"{fmt(v)} degrees" if k == "th" else f"{fmt(v)} {un}"
+    gv = ", ".join(f"{nm[k]} is {say_val(k, known[k])}" for k in ("L", "d", "h", "th") if k in known)
+    st = [{"say": f"The ladder AB leans against the wall: its foot A stands on the ground and its top B touches the wall. The wall is vertical, "
+                  "so angle C is a right angle and ABC is a right triangle.", "show": "C"},
+          {"say": f"We are given that {gv}.", "show": "ang" if "th" in known else "railA",
+           "set": [{"id": "hdim", "opacity": 1}] if "h" in known else [{"id": "ddim", "opacity": 1}] if "d" in known else []}]
+    board = []
+    k_ = tuple(sorted(known))
+    if "th" in known and "L" in known:
+        board = [f"\\sin\\theta = \\dfrac{{BC}}{{AB}} \\Rightarrow BC = {fmt(L)}\\sin {fmt(th)}^\\circ = {fmt(h)}",
+                 f"\\cos\\theta = \\dfrac{{AC}}{{AB}} \\Rightarrow AC = {fmt(L)}\\cos {fmt(th)}^\\circ = {fmt(d)}"]
+        st += [{"say": f"Sine theta is the opposite side over the hypotenuse, so the height BC is {fmt(L)} times sine {fmt(th)} degrees, which is {fmt(h)} {un}.",
+                "show": "hdim", "set": [{"id": "hdim", "opacity": 1}, {"id": "hlab", "opacity": 1}]},
+               {"say": f"Cos theta is the adjacent side over the hypotenuse, so the foot is {fmt(L)} times cos {fmt(th)} degrees, which is {fmt(d)} {un} from the wall.",
+                "show": "ddim", "set": [{"id": "ddim", "opacity": 1}, {"id": "dlab", "opacity": 1}]}]
+    elif "th" in known:
+        side, sv = ("d", d) if "d" in known else ("h", h)
+        board = ([f"\\tan\\theta = \\dfrac{{BC}}{{AC}} \\Rightarrow BC = {fmt(d)}\\tan {fmt(th)}^\\circ = {fmt(h)}",
+                  f"\\cos\\theta = \\dfrac{{AC}}{{AB}} \\Rightarrow AB = \\dfrac{{{fmt(d)}}}{{\\cos {fmt(th)}^\\circ}} = {fmt(L)}"] if side == "d" else
+                 [f"\\sin\\theta = \\dfrac{{BC}}{{AB}} \\Rightarrow AB = \\dfrac{{{fmt(h)}}}{{\\sin {fmt(th)}^\\circ}} = {fmt(L)}",
+                  f"\\tan\\theta = \\dfrac{{BC}}{{AC}} \\Rightarrow AC = \\dfrac{{{fmt(h)}}}{{\\tan {fmt(th)}^\\circ}} = {fmt(d)}"])
+        st += [{"say": (f"Tan theta is the height over the base, so BC is {fmt(d)} times tan {fmt(th)} degrees, which is {fmt(h)} {un}." if side == "d" else
+                        f"Sine theta is the height over the ladder, so the ladder AB is {fmt(h)} divided by sine {fmt(th)} degrees, which is {fmt(L)} {un}."),
+                "show": "hdim" if side == "d" else "railA", "set": [{"id": "hdim", "opacity": 1}, {"id": "hlab", "opacity": 1}]},
+               {"say": (f"And the ladder's length is {fmt(d)} divided by cos {fmt(th)} degrees, which is {fmt(L)} {un}." if side == "d" else
+                        f"And the foot is {fmt(h)} divided by tan {fmt(th)} degrees, which is {fmt(d)} {un} from the wall."),
+                "show": "railA" if side == "d" else "ddim", "set": [{"id": "ddim", "opacity": 1}, {"id": "dlab", "opacity": 1}]}]
+    else:
+        board = ["AB^2 = AC^2 + BC^2"]
+        if "L" not in known:
+            board.append(f"AB = \\sqrt{{{fmt(d)}^2 + {fmt(h)}^2}} = {fmt(L)}")
+            st.append({"say": f"By Pythagoras, the ladder squared equals the base squared plus the height squared, so the ladder is the square root of "
+                              f"{fmt(d)} squared plus {fmt(h)} squared, which is {fmt(L)} {un}.", "show": "railA",
+                       "set": [{"id": "hlab", "opacity": 1}, {"id": "dlab", "opacity": 1}, {"id": "hdim", "opacity": 1}, {"id": "ddim", "opacity": 1}]})
+        elif "h" not in known:
+            board.append(f"BC = \\sqrt{{{fmt(L)}^2 - {fmt(d)}^2}} = {fmt(h)}")
+            st.append({"say": f"By Pythagoras, the height squared equals the ladder squared minus the base squared, so BC is the square root of "
+                              f"{fmt(L)} squared minus {fmt(d)} squared, which is {fmt(h)} {un}.", "show": "hdim",
+                       "set": [{"id": "hdim", "opacity": 1}, {"id": "hlab", "opacity": 1}, {"id": "dlab", "opacity": 1}]})
+        else:
+            board.append(f"AC = \\sqrt{{{fmt(L)}^2 - {fmt(h)}^2}} = {fmt(d)}")
+            st.append({"say": f"By Pythagoras, the base squared equals the ladder squared minus the height squared, so AC is the square root of "
+                              f"{fmt(L)} squared minus {fmt(h)} squared, which is {fmt(d)} {un}.", "show": "ddim",
+                       "set": [{"id": "ddim", "opacity": 1}, {"id": "dlab", "opacity": 1}, {"id": "hlab", "opacity": 1}]})
+        board.append(f"\\cos\\theta = \\dfrac{{AC}}{{AB}} = \\dfrac{{{fmt(d)}}}{{{fmt(L)}}} \\Rightarrow \\theta = {fmt(th)}^\\circ")
+        st.append({"say": f"The angle with the ground: cos theta is {fmt(d)} over {fmt(L)}, so theta is {fmt(th)} degrees.", "show": "ang"})
+    ans_parts = {"h": f"height BC = {lab('h', h)}", "d": f"distance AC = {lab('d', d)}", "L": f"ladder AB = {lab('L', L)}", "th": f"angle θ = {lab('th', th)}"}
+    ans = "; ".join(ans_parts[k] for k in find_) or ans_parts["h"]
+    if pos2:
+        d2, h2, who, by, other = pos2; g2 = geo(d2, h2, s)
+        board.append((f"BC' = {fmt(h)} - {fmt(by)} = {fmt(h2)},\\; AC' = \\sqrt{{{fmt(L)}^2 - {fmt(h2)}^2}} = {fmt(d2)}" if who == "top" else
+                       f"AC' = {fmt(d)} + {fmt(by)} = {fmt(d2)},\\; BC' = \\sqrt{{{fmt(L)}^2 - {fmt(d2)}^2}} = {fmt(h2)}"))
+        st.append({"say": (f"Now the top slips down {fmt(by)} {un}. The ladder's length does not change, so the new height is {fmt(h2)} {un} "
+                           f"and by Pythagoras the foot is now {fmt(d2)} {un} from the wall: it has moved out by {fmt(other)} {un}." if who == "top" else
+                           f"Now the foot slides {fmt(by)} {un} further out. The ladder's length does not change, so the foot is {fmt(d2)} {un} away "
+                           f"and by Pythagoras the top is now {fmt(h2)} {un} high: it has slid down {fmt(other)} {un}."),
+                   "show": "A" if who == "top" else "B",
+                   "set": ladder_set(g2, d2, h2) + [{"id": "dlab", "text": f"AC = {lab('d', d2)}"}, {"id": "hlab", "text": f"BC = {lab('h', h2)}"}]})
+        ans += (f"; after the top slips {fmt(by)} {unit} the foot moves out {fmt(other)} {unit}" if who == "top" else
+                f"; after the foot slides {fmt(by)} {unit} the top slides down {fmt(other)} {unit}")
+    st.append({"say": "So, " + ans.replace("θ", "theta").replace("°", " degrees").replace(";", ",") + ".", "show": ""})
+    explain = ("**Given:** " + ", ".join(ans_parts[k].split(" = ")[0] + " = " + lab(k, known[k]) for k in ("L", "d", "h", "th") if k in known) +
+               ".\n\n**To find:** " + ", ".join(ans_parts[k].split(" = ")[0] for k in find_) + ".\n\n"
+               "**Step 1 — The right triangle:** the wall is vertical, so ABC has a right angle at C (AB = ladder, AC = base, BC = height).\n\n" +
+               "\n\n".join(f"**Step {i+2}:**\n\n$${b}$$" for i, b in enumerate(board)) + "\n\n**Answer:** " + ans + ".")
+    return pack("Ladder against a wall", objs, st, board, ans, explain, ans, "ladder against a wall — a right triangle")
+
 def exact_scene(query: str, language: str) -> dict | None:
     """Problems Zippy draws exactly itself. English narration only (other languages go to the AI, which translates)."""
     if language and not language.lower().startswith("en"): return None
-    try:
-        sc = auto_step(query)
-        if sc: print("[scene] exact built-in model: step")
-        return sc
-    except Exception as e:
-        print(f"[exact] {e}"); return None
+    for name, fn in (("step", auto_step), ("ladder", auto_ladder)):
+        try:
+            sc = fn(query)
+            if sc:
+                print(f"[scene] exact built-in model: {name}"); return sc
+        except Exception as e:
+            print(f"[exact] {name}: {e}")
+    return None
 
 # ─────────────────────────────────────────────────────────────────────
 #  CHEMISTRY — exact data worked out by the app (never from the AI's memory) + an expert method for tough questions
@@ -4608,95 +4985,205 @@ def check_arithmetic(text: str) -> tuple[str, list[str]]:
     clean = (text[:m.start()] + text[m.end():]).rstrip()
     return clean, errs
 
-ANIM_FAIL_NOTE = ("_I couldn't build an animation for this that passed Zippy's correctness check, so here it is in words rather "
-                  "than show you a wrong picture. Tap **Retry** to try the animation again._")
+ANIM_FAIL_NOTE = ("_The animation is still being built and checked — it will appear below as soon as it passes Zippy's "
+                  "correctness check._")
 
 def _is_animated(sc: dict | None) -> bool:
     """A real moving picture (simulation, custom/3D animation, traced graph or figure), not just a board of equations."""
     return bool(sc and (sc.get("sim") or sc.get("graph") or sc.get("geometry")))
 
-def _review_scene(query: str, sc: dict, language: str) -> list[str]:
-    """A second, strict pass: an examiner checks the finished animation against the question before anyone sees it.
-    Returns the definite mistakes it finds (an empty list = correct)."""
+def _scene_body(sc: dict, limit: int = 9000) -> str:
+    """The animation as the reviewer (and the repairer) sees it: what is drawn, where, how it moves, and what is said."""
     sim = sc.get("sim") or {}
-    if sim.get("facts"): return []                   # built from exact, computed facts (atoms, solved mechanics): nothing to guess
     show = {k: sc.get(k) for k in ("title", "kind", "board", "answer", "graph", "geometry")}
-    show["steps"] = [{k: st.get(k) for k in ("say", "show", "sim", "g") if st.get(k)} for st in sc.get("steps") or []]
+    show["steps"] = [{k: st.get(k) for k in ("say", "show", "sim", "g", "calc") if st.get(k)} for st in sc.get("steps") or []]
     if sim:
         s2 = json.loads(json.dumps(sim, ensure_ascii=False))
+        s2.pop("facts", None)
         prm = s2.get("params") if isinstance(s2.get("params"), dict) else None
         if prm and isinstance(prm.get("objects"), list):            # custom animation: what each object is, where, and how it moves
             prm["objects"] = [{k: o.get(k) for k in ("id", "type", "label", "text", "x", "y", "x2", "y2", "w", "h", "r", "q", "angle",
                                                      "color", "move", "kind", "ri", "expr", "pts", "on", "c", "a", "b", "axis", "normal",
                                                      "tilt", "rot", "size", "double", "plane", "of", "ex", "ey", "ez", "tr", "xr", "yr",
-                                                     "el", "order", "verts", "faces") if o.get(k) is not None}
+                                                     "el", "order", "verts", "faces", "opacity", "names") if o.get(k) is not None}
                               for o in prm["objects"][:70]]
         show["sim"] = s2
     if sc.get("explain"): show["explain"] = str(sc["explain"])[:1500]
     body = json.dumps(show, ensure_ascii=False)
-    if len(body) > 9000: body = body[:9000] + "…"
-    system = ("You are a strict senior examiner in physics, chemistry, biology and mathematics. A student will watch this animated "
-              "explanation, so it must contain NO mistakes. Check it against the question and against correct textbook science:\n"
-              "• facts, definitions, formulas, numbers, units, signs and the final answer;\n"
-              "• the order of the steps (cause before effect, each stage in its real sequence);\n"
-              "• the picture: every labelled part is the right thing, in a sensible place, and anything that moves goes the RIGHT way "
-              "(conventional current + to − outside a cell, electrons the opposite way; field lines N→S and away from + charge; "
-              "blood, light rays, particles, reactions and graphs in their true direction and shape);\n"
-              "• every step talks about something that is actually in the picture, and what it says matches what is shown.\n"
-              "Ignore style, wording and small layout choices — report ONLY definite errors a teacher would mark wrong.\n"
-              'Reply with ONLY JSON: {"ok": true} or {"ok": false, "errors": ["short, specific fix 1", "fix 2"]}')
-    try:
-        raw, used = llm_patient([{"role": "system", "content": system},
-                                 {"role": "user", "content": f"QUESTION: {query[:1500]}\n\nANIMATION (JSON):\n{body}"}],
-                                "chat", max_tokens=900, temperature=0.0, json_mode=True, max_wait=10)
-    except Exception as e:
-        print(f"[review] skipped: {e}"); return []
-    d = _parse_json(raw)
-    if not isinstance(d, dict): return []
-    errs = [str(e).strip()[:240] for e in (d.get("errors") or []) if str(e).strip()][:6]
-    if d.get("ok") is True and not errs: return []
-    print(f"[review] {len(errs)} problem(s) via {used}: {'; '.join(errs)[:300]}")
-    return errs
+    if len(body) > limit:
+        show.pop("explain", None); body = json.dumps(show, ensure_ascii=False)
+    return body if len(body) <= limit else body[:limit] + "…"
 
-def make_scene(query: str, language: str, ctx: str = "", solution: str = "", explicit: bool = False, budget: float = 100) -> dict | None:
-    """A visual explanation. If an animation was asked for in words it must really animate; every result is checked
-    by a strict reviewer and rebuilt with its corrections — a picture that is still wrong is never shown."""
+_REVIEW_SYS = ("You are a strict senior examiner in physics, chemistry, biology and mathematics. A student will watch this animated "
+               "explanation, so it must contain NO mistakes. Check it against the question and against correct textbook science:\n"
+               "• facts, definitions, formulas, numbers, units, signs and the final answer;\n"
+               "• the order of the steps (cause before effect, each stage in its real sequence);\n"
+               "• the picture: every labelled part is the right thing, in a sensible place, TOUCHING what it should touch (a ladder's "
+               "foot on the floor and its top on the wall, a block on its surface, a string on its pulley), and anything that moves goes "
+               "the RIGHT way (conventional current + to − outside a cell, electrons the opposite way; field lines N→S and away from + "
+               "charge; blood, light rays, particles, reactions and graphs in their true direction and shape);\n"
+               "• every step talks about something that is actually in the picture, and what it says matches what is shown.\n"
+               "• 3D scenes (model scene3d): every solid, plane and point sits where it should in space (a cutting plane really "
+               "passes through the solid it cuts; a section is the right curve for the plane's tilt — circle, ellipse, parabola, "
+               "hyperbola; vectors start at the right point and point the right way; the camera turns to show the part being "
+               "explained), and every step changes the 3D scene;\n"
+               "Ignore style, wording, colours, missing extras and small layout choices — report ONLY definite errors a teacher would "
+               "mark wrong. Each error must say exactly WHAT to change (which object id / step number / value, and to what).\n"
+               "Then give a verdict: \"fix\" when the animation is basically right and only some parts need correcting (the usual "
+               "case), or \"redo\" ONLY when it is wrong at its core — it explains a different concept or problem, uses a model that "
+               "cannot show this at all, or most of the picture is wrong — so repairing it would be pointless.\n"
+               'Reply with ONLY JSON: {"ok": true} or {"ok": false, "verdict": "fix"|"redo", "errors": ["step 3: … → …", "object P: … → …"]}')
+
+def _review_full(query: str, sc: dict, language: str) -> tuple[list[str], bool]:
+    """A strict examiner checks the finished animation against the question before anyone sees it.
+    Returns (the definite mistakes, whether it is wrong at its core and must be built again from scratch)."""
+    if (sc.get("sim") or {}).get("facts"): return [], False   # built from exact, computed facts: nothing to guess
+    try:
+        raw, used = llm_patient([{"role": "system", "content": _REVIEW_SYS},
+                                 {"role": "user", "content": f"QUESTION: {query[:1500]}\n\nANIMATION (JSON):\n{_scene_body(sc)}"}],
+                                "chat", max_tokens=750, temperature=0.0, json_mode=True, max_wait=15)
+    except Exception as e:
+        print(f"[review] skipped: {e}"); return [], False
+    d = _parse_json(raw)
+    if not isinstance(d, dict): return [], False
+    errs = [str(e).strip()[:240] for e in (d.get("errors") or []) if str(e).strip()][:6]
+    if d.get("ok") is True and not errs: return [], False
+    redo = str(d.get("verdict") or "").lower().strip() == "redo" and bool(errs)
+    print(f"[review] {len(errs)} problem(s){' — REDO' if redo else ''} via {used}: {'; '.join(errs)[:300]}")
+    return errs, redo
+
+def _review_scene(query: str, sc: dict, language: str) -> list[str]:
+    return _review_full(query, sc, language)[0]
+
+def _confirm_errors(query: str, sc: dict, errs: list[str]) -> list[str]:
+    """Reviewers sometimes complain about things that are fine. When complaints survive a fix, a second examiner keeps
+    only the real ones — so a correct animation is never thrown away because of a false alarm."""
+    if not errs: return []
+    system = ("You double-check another examiner's complaints about an animated explanation. For EACH complaint decide, using only the "
+              "question and correct textbook science, whether it is a REAL error a teacher would mark wrong. A complaint is NOT real if the "
+              "animation already does what it asks, if it only wants extra detail or a different (equally correct) style, or if the "
+              "complaint itself is scientifically wrong. Reply with ONLY JSON: {\"real\": [numbers of the real complaints, from 1]}")
+    lst = "\n".join(f"{i+1}. {e}" for i, e in enumerate(errs))
+    try:
+        raw, _ = llm_patient([{"role": "system", "content": system},
+                              {"role": "user", "content": f"QUESTION: {query[:1500]}\n\nANIMATION (JSON):\n{_scene_body(sc, 7000)}\n\nCOMPLAINTS:\n{lst}"}],
+                             "chat", max_tokens=200, temperature=0.0, json_mode=True, max_wait=15)
+    except Exception as e:
+        print(f"[confirm] skipped: {e}"); return errs
+    d = _parse_json(raw)
+    if not isinstance(d, dict) or not isinstance(d.get("real"), list): return errs
+    keep = [errs[int(i) - 1] for i in d["real"] if isinstance(i, (int, float)) and 1 <= int(i) <= len(errs)]
+    if len(keep) < len(errs): print(f"[confirm] {len(errs) - len(keep)} false alarm(s) dropped, {len(keep)} real")
+    return keep
+
+def make_scene(query: str, language: str, ctx: str = "", solution: str = "", explicit: bool = False, budget: float = 100,
+               max_rounds: int = 4, seed: dict | None = None, seed_errs: list | None = None, progress=None,
+               give_best: bool = False) -> dict | None:
+    """A visual explanation that gets better every round until it is right.
+    Each round: REPAIR the best version so far (keeping everything that is right) → strict review → second opinion on
+    complaints that survive a fix. Only when the reviewer says the animation is wrong at its core ("redo") is it thrown
+    away and designed again from scratch — with every earlier mistake listed so none comes back. Repairs, redesigns and
+    3D scenes are thought through first (reasoning on). The best version is always kept, so a round never makes it worse.
+    give_best: when the rounds or the time run out, return the best version (with '_errs' = what is still flagged)."""
     ex = exact_scene(query, language)
     if ex: return ex                                      # drawn exactly from the geometry: nothing to check or fix
     t0 = time.time()
-    need3d = bool(WANTS_3D_RE.search(query))
+    say = progress or (lambda s: None)
+    need3d = bool(WANTS_3D_RE.search(query)) or bool(re.search(r"\b(" + _S3_SEC + r")\b", query, re.I))
     def good(x):                                    # a real animation — and a 3D one when 3D was asked for
-        return _is_animated(x) and (not need3d or ((x.get("sim") or {}).get("model") in _3D_MODELS))
-    note3d = ("\n\n(The user asked for a 3D ANIMATION: use kind 'sim' with model 'scene3d' (or 'space' for spinning / rolling rigid "
-              "bodies, 'molecule' for molecules) — never a flat 2D drawing. Every step must change the 3D scene with 'set' (move or "
-              "tilt objects, grow curves, turn the camera to the part being explained).)" if need3d else "")
+        return _is_animated(x) and (not WANTS_3D_RE.search(query) or ((x.get("sim") or {}).get("model") in _3D_MODELS))
+    note3d = ("\n\n(This needs a 3D ANIMATION: use kind 'sim' with model 'scene3d' (or 'space' for spinning / rolling rigid "
+              "bodies, 'molecule' for molecules) — never a flat 2D drawing. PLAN IT FIRST: list every object with its exact "
+              "coordinates, sizes and angles, check that each one sits where it must (a cutting plane passes through the solid, "
+              "vectors start at the right point), then write the steps — every step changes the 3D scene with 'set' (move or tilt "
+              "objects, grow curves, turn the camera to the part being explained).)" if need3d else "")
     force_note = ("\n\n(The user EXPLICITLY asked for an ANIMATION. A board of equations alone is NOT enough: use kind 'sim' with a "
                   "model that fits, or the CUSTOM ANIMATION / 3D ANIMATION tools, so the picture really moves step by step as the voice "
                   "explains it. Every object, label, direction and step must be scientifically correct.)")
-    sc = _make_scene(query + (force_note if explicit else "") + note3d, language, ctx, solution, force=False)
-    if sc is None or (explicit and not good(sc)):
-        print("[scene] first attempt unusable" + (" (no animation)" if sc else "") + " — one simpler try")
-        sc2 = _make_scene(query + (force_note if explicit else "") + note3d +
-                          "\n\n(Keep it simple and complete: valid JSON in the schema, 4-5 steps, board of 2-5 lines, "
-                          "and a sim, graph or geometry that shows this exact problem.)", language, ctx, solution, force=explicit)
-        if sc2 and (good(sc2) or not good(sc)): sc = sc2
-    if sc is None: return None
-    if explicit and not good(sc): return None                     # asked for an animation (in 3D): a board or flat picture is not one
-    rounds = 2 if explicit else 1
-    for r_ in range(rounds + 1):
-        if time.time() - t0 > budget:                              # the page waits for a reply: keep inside the time given
-            return sc if r_ == 0 else None                         # (slow servers: the first build goes out unreviewed)
-        errs = _review_scene(query, sc, language)
-        if not errs: return sc
-        if r_ == rounds or time.time() - t0 > budget - 15:
-            print("[scene] still has mistakes after fixing — not shown"); return None
-        fix = ("\n\nA STRICT REVIEWER FOUND THESE MISTAKES in your previous animation — the new one must have none of them "
-               "(and no new ones): " + " | ".join(errs))
-        sc_new = _make_scene(query + (force_note if explicit else "") + note3d + fix, language, ctx, solution, force=explicit and not good(sc))
-        if not sc_new or (explicit and not good(sc_new)):
-            print("[scene] fix attempt unusable — not shown"); return None
-        sc = sc_new
-    return None
+    base_q = query + (force_note if explicit else "") + note3d
+    simple = ("\n\n(Keep it simple and complete: valid JSON in the schema, 4-6 steps, board of 2-5 lines, "
+              "and a sim, graph or geometry that shows this exact problem.)")
+    best, best_errs, best_redo = (seed, list(seed_errs or []), False) if seed else (None, None, False)
+    history: list[str] = list(seed_errs or [])           # every mistake ever found: no version may bring one back
+    stale, builds, redos, last_body = 0, 0, 0, ""
+    fresh = best is None                                  # build from scratch (first time, or after a 'redo' verdict)
+    def left(): return budget - (time.time() - t0)
+    def better(sc_, e_, r_):
+        if best is None: return True
+        if explicit and good(sc_) != good(best): return good(sc_)
+        if best_redo != r_: return best_redo              # a sound design beats one that is wrong at its core
+        return len(e_) <= len(best_errs)                   # a tie goes to the newer, repaired version
+    for rnd in range(max_rounds + 1):
+        if left() < 12: break
+        if fresh:                                         # 1a. design it (again) from scratch, thinking it through
+            say("Building the animation…" if best is None else "The checker found it wrong at its core — redesigning it from scratch…")
+            avoid = ("\n\nEARLIER VERSIONS WERE WRONG. Think it through again from the science and avoid ALL of these mistakes: "
+                     + " | ".join(history)[:1800]) if history else ""
+            sc = _make_scene(base_q + avoid + (simple if builds >= 2 else ""), language, ctx, solution,
+                             force=builds >= 1 and explicit, think="high" if (history or need3d) else "")
+            builds += 1
+            if sc is None:
+                if builds >= 3 and left() < 40: break
+                time.sleep(min(6, max(0, left() - 12)))    # the free models are busy: wait a moment, then try again
+                continue
+            fresh = False
+        else:                                             # 1b. repair the best version: keep what's right, fix what's flagged
+            if not best_errs: break
+            say(f"Improving it: fixing {len(best_errs)} problem{'s' if len(best_errs) != 1 else ''} the checker found (round {rnd})…")
+            fix = ("\n\nA STRICT REVIEWER CHECKED YOUR PREVIOUS ANIMATION (given below) AND FOUND THESE MISTAKES. Think about why each "
+                   "one is wrong and what the correct science is, then fix every one: " + " | ".join(best_errs) +
+                   ("\nMistakes found in earlier versions that must NOT come back: " + " | ".join(h for h in history if h not in best_errs)[:1500]
+                    if len(history) > len(best_errs) else ""))
+            sc = _make_scene(base_q + fix, language, ctx, solution, force=explicit and not good(best), prev=best, think="medium")
+            if sc is None:
+                stale += 1
+                if stale >= 3: break
+                continue
+        # 2. check it (skip when nothing changed)
+        body = _scene_body(sc)
+        if body == last_body:
+            stale += 1
+            if stale >= 3: break
+            continue
+        last_body = body
+        say("Checking every fact, label and direction…")
+        errs, redo = _review_full(query, sc, language)
+        if errs and not redo and best is not None and best_errs and len(errs) >= len(best_errs):
+            errs = _confirm_errors(query, sc, errs)          # complaints survived a fix: a second opinion drops false alarms
+        if explicit and not good(sc):
+            errs = errs + ["it is not an animation — use kind 'sim' (canvas / scene3d / a model) so the picture moves step by step"]
+        history += [e for e in errs if e not in history]
+        if better(sc, errs, redo):
+            stale = 0 if (best is None or len(errs) < len(best_errs) or (best_redo and not redo)) else stale + 1
+            best, best_errs, best_redo = sc, errs, redo
+        else:
+            stale += 1
+        if not best_errs:
+            say("Passed the check ✓")
+            print(f"[scene] passed the check after {rnd + 1} round(s), {time.time() - t0:.0f}s")
+            return best
+        if redo and redos < 2:                            # the AI judged it wrong at its core: design it again
+            redos += 1; fresh = True; last_body = ""
+            continue
+        if stale >= 3:
+            print("[scene] no progress for 3 rounds — stopping this pass")
+            break
+    if best is None: return None
+    if not best_errs: return best
+    if give_best:
+        best = dict(best); best["_errs"] = best_errs
+        return best
+    print("[scene] still has mistakes — not shown yet"); return None
+
+def finish_scene(sc: dict | None) -> dict | None:
+    """Last pass before a scene leaves the server: internal fields go, and a picture the checker still had doubts about says so."""
+    if not sc: return sc
+    errs = sc.pop("_errs", None)
+    if errs:
+        note = ("> ⚠️ **Checker's note:** Zippy rebuilt this animation several times. Its reviewer still flags: " +
+                "; ".join(str(e) for e in errs[:3]) + ". Read the worked steps with this in mind.\n\n")
+        sc["explain"] = note + str(sc.get("explain") or "")
+    return sc
 
 
 _NUMW = {"two": 2, "three": 3, "four": 4, "five": 5, "2": 2, "3": 3, "4": 4, "5": 5, "both": 2}
@@ -4754,7 +5241,8 @@ def _system_feedback(cand: dict, query: str) -> str:
             errs.append(f"step {j+1} shows '{sh}', which is not a body, link, surface or force id ({', '.join(sorted(ids))[:120]})")
     return "; ".join(list(dict.fromkeys(errs))[:6])
 
-def _make_scene(query: str, language: str, ctx: str = "", solution: str = "", force: bool = False) -> dict | None:
+def _make_scene(query: str, language: str, ctx: str = "", solution: str = "", force: bool = False, prev: dict | None = None,
+                think: str = "") -> dict | None:
     system = (f"You are an excellent maths teacher making a short animated visual explanation. Today is {today_str()}.\n"
               "Reply with ONLY JSON:\n"
               '{"title":"short title","kind":"graph|geometry|board",'
@@ -5062,6 +5550,10 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "", fo
            (f"\n\n(Earlier conversation — background only; use its topic only if the question above does not name one):\n{ctx}" if ctx else "") + \
            (f"\n\nA careful worked solution (already checked). Build the visual explanation from it — same set-up, same "
             f"numbers, same final answer (only change something if it is definitely wrong):\n{solution[:5000]}" if solution else "")
+    if prev:                                              # a repair: start from the last version and change only what is wrong
+        user += ("\n\nYOUR PREVIOUS ANIMATION (the page's cleaned-up form of it). Keep everything in it that is right — same set-up, "
+                 "same object ids where they are fine — and change ONLY what the reviewer flagged. Reply with the complete corrected JSON "
+                 "in the schema above (for model 'canvas' put the objects under \"canvas\", for 'scene3d' under \"scene3d\"):\n" + _scene_body(prev, 8000))
     # when the simulator can work the problem exactly, the explanation must agree with it
     pend = auto_pendulum(query) or auto_wedge(query) or auto_stack(query) or auto_train(query)
     pre = None if pend else auto_motion(query)
@@ -5130,8 +5622,8 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "", fo
     for attempt in range(2):
         try:
             raw, used = llm_patient([{"role": "system", "content": system}, {"role": "user", "content": user}],
-                                    "chat", max_tokens=6500 if custom else 4200, temperature=0.25 if not attempt else 0.15, json_mode=True,
-                                    **({"reasoning": "medium"} if custom else {}))
+                                    "chat", max_tokens=6500 if (custom or think) else 4200, temperature=0.25 if not attempt else 0.15, json_mode=True,
+                                    **({"reasoning": think or "medium"} if (custom or think) else {}))
         except Exception as e:
             print(f"[scene] {e}"); break
         cand = _parse_json(raw)
@@ -5854,36 +6346,76 @@ def image_status(jid: str):
 # ─────────────────────────────────────────────────────────────────────
 SCENE_JOBS: dict[str, dict] = {}
 
-def _run_scene_job(jid: str, query: str, lang: str, ctx: str, solution: str, explicit: bool, autoplay: bool):
+JOB_ROUNDS = int(os.getenv("ANIM_JOB_ROUNDS", "6"))     # repair rounds per background run before pausing to save quota
+JOB_SECONDS = float(os.getenv("ANIM_JOB_SECONDS", "300"))
+
+def _run_scene_job(jid: str, query: str, lang: str, ctx: str, solution: str, explicit: bool, autoplay: bool,
+                   seed: dict | None = None, seed_errs: list | None = None):
+    """Builds, checks and improves the animation for a fixed number of rounds. If it passes → done. If not → 'paused':
+    the best version so far is shown with what the checker still flags, and the page offers 'Continue building',
+    which carries on from exactly that version (nothing is thrown away, no quota spent until the user asks)."""
     job = SCENE_JOBS[jid]
+    def note(s):
+        with JOBS_LOCK: job["note"] = s
     try:
-        sc = make_scene(query, lang, ctx, solution=solution, explicit=explicit, budget=300)
-        if sc:
+        sc = make_scene(query, lang, ctx, solution=solution, explicit=explicit, budget=JOB_SECONDS, max_rounds=JOB_ROUNDS,
+                        seed=seed, seed_errs=seed_errs, progress=note, give_best=True)
+        if sc is None and seed: sc = {**seed, "_errs": list(seed_errs or [])}
+        if sc and not sc.get("_errs"):
             if solution: sc["solution"] = solution[:9000]
             if autoplay: sc["autoplay"] = True
-            with JOBS_LOCK: job.update(status="done", scene=_brand_all(sc))
-            print(f"[scene job] {jid} ready in {time.time() - job['created']:.0f}s")
-        else:
-            with JOBS_LOCK: job.update(status="failed", error="no animation passed the correctness check")
+            with JOBS_LOCK: job.update(status="done", scene=_brand_all(finish_scene(sc)))
+            print(f"[scene job] {jid} passed in {time.time() - job['created']:.0f}s")
+            return
+        errs = list((sc or {}).get("_errs") or [])
+        keep = {k: v for k, v in sc.items() if k != "_errs"} if sc else None
+        shown = None
+        if keep:
+            shown = finish_scene({**keep, "_errs": errs})
+            if solution: shown["solution"] = solution[:9000]
+            shown = _brand_all(shown)
+        with JOBS_LOCK:
+            job.update(status="paused", scene=shown, errs=errs, seed=keep,
+                       error=("Stopped to save quota — the checker still flags " + str(len(errs)) + " problem" + ("s" if len(errs) != 1 else "")
+                              if keep else "Stopped to save quota — the free AI services were too busy to build it"))
+        print(f"[scene job] {jid} paused with {len(errs)} problem(s) left")
     except Exception as e:
         print(f"[scene job] {jid}: {e}")
-        with JOBS_LOCK: job.update(status="failed", error="the animation could not be built")
+        with JOBS_LOCK: job.update(status="paused", scene=None, errs=list(seed_errs or []), seed=seed,
+                                   error="Stopped — something went wrong while building it")
 
-def start_scene_job(query: str, lang: str, ctx: str, solution: str, explicit: bool, autoplay: bool) -> str:
+def start_scene_job(query: str, lang: str, ctx: str, solution: str, explicit: bool, autoplay: bool,
+                    seed: dict | None = None, seed_errs: list | None = None) -> str:
     jid = uuid.uuid4().hex[:16]
     with JOBS_LOCK:
-        cut = time.time() - 30 * 60
+        cut = time.time() - 60 * 60
         for k in [k for k, v in SCENE_JOBS.items() if v["created"] < cut]: SCENE_JOBS.pop(k, None)
-        SCENE_JOBS[jid] = {"status": "working", "scene": None, "error": None, "created": time.time()}
-    threading.Thread(target=_run_scene_job, args=(jid, query, lang, ctx, solution, explicit, autoplay), daemon=True).start()
+        SCENE_JOBS[jid] = {"status": "working", "scene": None, "error": None, "created": time.time(), "note": "",
+                           "args": (query, lang, ctx, solution, explicit, autoplay)}
+    threading.Thread(target=_run_scene_job, args=(jid, query, lang, ctx, solution, explicit, autoplay, seed, seed_errs), daemon=True).start()
     return jid
+
+@app.post("/scene/{jid}/continue")
+def scene_continue(jid: str):
+    """'Continue building': carry on improving from the best version of a paused job (a new job id)."""
+    with JOBS_LOCK:
+        j = SCENE_JOBS.get(jid)
+        if not j or not j.get("args"): return {"error": "This animation expired. Ask again to rebuild it."}
+        if j["status"] == "working": return {"jid": jid}
+        args, seed, errs = j["args"], j.get("seed"), j.get("errs")
+    return {"jid": start_scene_job(*args, seed=seed, seed_errs=errs)}
+
+@app.post("/scene/{jid}/retry")
+def scene_retry(jid: str):
+    return scene_continue(jid)
 
 @app.get("/scene/{jid}")
 def scene_status(jid: str):
     with JOBS_LOCK:
         j = SCENE_JOBS.get(jid)
         if not j: return {"status": "missing", "error": "This animation expired. Ask again to rebuild it."}
-        return {"status": j["status"], "scene": j["scene"], "error": j["error"], "elapsed": round(time.time() - j["created"])}
+        return {"status": j["status"], "scene": j["scene"], "error": j["error"], "note": j.get("note", ""), "errs": j.get("errs") or [],
+                "elapsed": round(time.time() - j["created"])}
 
 
 @app.post("/chat")
@@ -5997,6 +6529,9 @@ def chat(req: ChatRequest):
         if not memory and study_ctx: memory = study_ctx
 
     plain_q = not req.images and "ATTACHED FILE CONTENT" not in req.message and not quiz_wanted and not cards_wanted
+    if plain_q and re.search(r"\b[a-z]{1,3}\d", q):          # 'ch4', 'nh3', 'h2o' typed in lower case → CH4, NH3, H2O
+        q2 = fix_formula_case(q)
+        if q2 != q: print(f"[chem] formula case fixed: {q[:60]} → {q2[:60]}"); q = q2
     # "give animation", "animate it", "show it as a simulation": animate the problem asked just before
     scene_q = q
     if re.search(r'\b(animat\w*|simulat\w*|visuali[sz]\w*|visual|show (it|me|this|that)|demo|video)\b', q, re.I):
@@ -6017,6 +6552,7 @@ def chat(req: ChatRequest):
     voice = bool(VOICE_ASK_RE.search(q))                         # "…with voice": start the narrated animation by itself
     visual = plain_q and (explicit_anim or scene_wanted(scene_q if scene_q != q else (q if has_own_topic(q) and "Visual explanation" not in study_ctx else (q + " " + study_ctx))))
     anim_failed = False
+    anim_job = None                                # the animation keeps being built and fixed in the background
     if visual:
         ex = exact_scene(scene_q, lang)
         if ex:
@@ -6030,12 +6566,17 @@ def chat(req: ChatRequest):
         if sol:
             return _out(sol, "Solved with careful reasoning.", [], study=True, steps=False)
     if visual:
-        sc = make_scene(scene_q, lang, study_ctx, explicit=explicit_anim)
-        if sc:
+        sc = make_scene(scene_q, lang, study_ctx, explicit=explicit_anim, budget=75, max_rounds=2, give_best=True)
+        if sc and not sc.get("_errs"):
             if voice or explicit_anim: sc["autoplay"] = True
-            return _out("", "Made a visual explanation.", [], scene=sc)
-        anim_failed = explicit_anim
-        if anim_failed and scene_q != q:             # "animate it" failed: answer the earlier question in words instead
+            return _out("", "Made a visual explanation.", [], scene=finish_scene(sc))
+        # not right yet (or the AI was busy): answer in words now and keep improving the animation in the background,
+        # starting from the best version so far — the page collects it when it passes the check
+        anim_job = start_scene_job(scene_q, lang, study_ctx, "", explicit_anim, voice or explicit_anim,
+                                   seed={k: v for k, v in sc.items() if k != "_errs"} if sc else None,
+                                   seed_errs=(sc or {}).get("_errs"))
+        anim_failed = True
+        if scene_q != q:                             # "animate it": answer the earlier question in words meanwhile
             req.message = req.message + f"\n\n(The user wants this explained: {scene_q[:1200]})"
 
     # ── 4. Instant replies ──
@@ -6048,12 +6589,12 @@ def chat(req: ChatRequest):
     think = decide_search(q, req.search)
     curric = bool(CURRIC_RE.search(q))
     akey = answer_key(q, req) if (not think.get("needs_search") or curric) and not quiz_wanted else None
-    hit = ANSWER_CACHE.get(akey) if akey and not anim_failed else None
+    hit = ANSWER_CACHE.get(akey) if akey else None
     if hit and time.time() - hit[0] < 12 * 3600:
         ANSWER_CACHE.move_to_end(akey)
         print("[cache] saved answer reused"); count_saved()
         return _out(hit[1]["reply"], "Answered from a saved copy — no AI quota used.", hit[1]["sources"],
-                    study=hit[1]["study"], steps=hit[1]["steps"], cached=True)
+                    study=hit[1]["study"], steps=hit[1]["steps"], cached=True, **({"scene_job": anim_job} if anim_job else {}))
     reasoning = think.get("reasoning", "")
     ctx, sources = "", []
     if think.get("needs_search"):
@@ -6090,12 +6631,14 @@ def chat(req: ChatRequest):
     try:
         reply, used = llm_patient(msgs, role, max_tokens=reply_budget(req.prefs, saver, study, solve, bool(codey)),
                                   temperature=0.3 if solve else 0.5 if study else 0.6)
-        if anim_failed: reply = reply.rstrip() + "\n\n" + ANIM_FAIL_NOTE
+        if anim_job: reply = reply.rstrip() + "\n\n" + ANIM_FAIL_NOTE
         out = {"reply": reply, "sources": sources, "study": bool(study and not codey),
                "steps": bool(solve and not practice and "### Step" in reply)}
         if akey and not codey and not anim_failed and len(reply) > 40:
             ANSWER_CACHE[akey] = (time.time(), out)
             while len(ANSWER_CACHE) > 300: ANSWER_CACHE.popitem(last=False)
-        return _out(reply, reasoning, sources, study=out["study"], steps=out["steps"])
+        return _out(reply, reasoning, sources, study=out["study"], steps=out["steps"], **({"scene_job": anim_job} if anim_job else {}))
     except RuntimeError as e:
+        if anim_job: return _out("_Building the animation and checking it — it will appear below._",
+                                 "The animation is being built and checked.", [], scene_job=anim_job)
         return _busy(e)
