@@ -2580,8 +2580,8 @@ def scene_wanted(q: str) -> bool:
     if wants_animation(q): return True                                 # asked for an animation: always make one (a custom one if no model fits)
     if _LOOP_RE.search(q) and re.search(r"\b(ball|block|car|bead|object|body|particle|cart|trolley|toy|coaster|track)\b", q, re.I):
         return True                                                    # a ball on a vertical loop: it really rides the track
-    if (_SYM_RE.search(q) or _POS_RE.search(q)) and any(re.search(rx, q, re.I) for _, rx in _SYM_SOLIDS + _SYM_MOLS):
-        return True                                                    # planes of symmetry (solids, molecules): drawn exactly in 3D
+    if _SYM_ANY_RE.search(q) or _OPT_RE.search(q) or _POL_RE.search(q) or (_POS_RE.search(q) and any(re.search(rx, q, re.I) for _, rx in _SYM_SOLIDS + _SYM_MOLS)):
+        return True                                                    # symmetry of any molecule / solid: found and drawn in 3D                                                    # planes of symmetry (solids, molecules): drawn exactly in 3D
     if auto_element(q) and (TEACH_RE.search(q) or VIS_ASK_RE.search(q) or re.search(
             r"\b(structure|configuration|distribution|shells?|arrangement|electrons?|model|diagram|show|draw|valenc\w*|orbitals?)\b", q, re.I)):
         return True                                                    # the atom of an element: its exact shells and configuration
@@ -2663,6 +2663,9 @@ SIM_SPEC = {   # model: (parameters with safe ranges, ids you can point at, even
                    ["combine", "through", "bounce", "crash", "absorb", "emit", "filled"], ["predict", "spectrum", "ladder", "waves", "boxes", "order"]),
     "mo":         ({}, ["sigma1s", "sigma1s_star", "sigma2s", "sigma2s_star", "pi2p", "sigma2p", "pi2p_star", "sigma2p_star", "bo", "mag", "vbt",
                         "aoA", "aoB", "e"], ["filled"], ["shapes", "vbt", "ao"]),
+    "polarimeter": ({"alpha": (-180, 180, 20), "l": (0.05, 20, 1), "c": (0, 5, 0), "spec": (-2000, 2000, 0)},
+                   ["lamp", "polariser", "tube", "analyser", "eye", "endview", "nicol", "biot", "dial", "wave", "unpol", "status"],
+                   ["polarised", "rotated", "matched", "dextro", "laevo", "racemic", "end"], ["nicol", "endview", "biot", "unpol"]),
     "wave":       ({"n": (1, 8, 3), "L": (0.05, 20, 1), "v": (1, 2000, 100), "lam": (100, 1200, 550), "d": (0.005, 5, 0.2), "D": (0.1, 10, 1),
                     "phi": (0.5, 8, 2.3), "I": (0.2, 3, 1)},
                    ["string", "node", "antinode", "lambda", "components", "h1", "h2", "h3", "h4", "formula", "source", "slits", "waves", "screen",
@@ -3725,7 +3728,7 @@ def _s3_obj(o: dict, i: int, ids: set) -> dict | None:
 def sanitize_scene3d(sd: dict) -> dict | None:
     cv = sd.get("scene3d") if isinstance(sd.get("scene3d"), dict) else (sd.get("params") if isinstance(sd.get("params"), dict) and sd["params"].get("objects") else sd)
     objs, ids = [], set()
-    for i, o in enumerate((cv.get("objects") or [])[:40]):
+    for i, o in enumerate((cv.get("objects") or [])[:160]):
         c = _s3_obj(o, i, ids)
         if c: objs.append(c); ids.add(c["id"])
     objs = [o for o in objs if o["type"] != "section" or (o.get("plane") in ids and o.get("of") in ids)]
@@ -3737,7 +3740,7 @@ def sanitize_scene3d(sd: dict) -> dict | None:
 
 def _s3_set(lst, ids: set) -> list:
     out = []
-    for ch in (lst if isinstance(lst, list) else [])[:12]:
+    for ch in (lst if isinstance(lst, list) else [])[:200]:
         if not isinstance(ch, dict): continue
         cid = str(ch.get("id"))
         if cid == "camera":
@@ -3865,6 +3868,7 @@ def _scene_manual(system: str, topic: str, force: bool = False) -> str:
         parts[k] = system[i: idx[j + 1][1] if j + 1 < len(idx) else len(system)]
     want = {k for k, rx in _SEC_RE.items() if re.search(rx, topic, re.I)}
     if auto_element(topic): want.add("chem")                          # the atom of an element is drawn by the chemistry models
+    if _SYM_ANY_RE.search(topic) or _OPT_RE.search(topic): want.add("chem")   # symmetry / optical activity: the symmetry engine
     if "space" in want and not re.search(r"\b(top|cone|axle|3d|precess\w*|gyroscope|angular momentum|rolling without slipping|jee ?adv\w*)\b", topic, re.I):
         want.discard("space")
     sims = want & {"sim", "system", "space", "chem", "fluid", "thermo"}
@@ -4978,11 +4982,940 @@ _SEP_RE = re.compile(r"\b(individual\w*|separate\w*|seperat\w*|seprat\w*|one (by
                      r"apart|isolat\w*)\b", re.I)
 _POS_RE = re.compile(r"\b(pos|p\.o\.s)\b", re.I)                        # "pos of ch4": planes of symmetry
 
+# ══════════════════════════════════════════════════════════════════════════════════════════════════════════════
+#  SYMMETRY OF ANY MOLECULE OR SOLID — nothing pre-drawn: real 3D coordinates in, every mirror plane and the centre
+#  of symmetry FOUND by testing (reflect / invert every atom and check an identical atom is there), then animated.
+#  Coordinates: VSEPR (one central atom: SF6, XeF4, NH4⁺ …) → RDKit 3D (if installed) → PubChem 3D → the AI's own.
+# ══════════════════════════════════════════════════════════════════════════════════════════════════════════════
+_COV_R = {"H": .31, "Be": .96, "B": .84, "C": .76, "N": .71, "O": .66, "F": .57, "Al": 1.21, "Si": 1.11, "P": 1.07, "S": 1.05,
+          "Cl": 1.02, "Ga": 1.22, "Ge": 1.20, "As": 1.19, "Se": 1.20, "Br": 1.20, "Kr": 1.16, "Sn": 1.39, "Sb": 1.39, "Te": 1.38,
+          "I": 1.39, "Xe": 1.40, "Rn": 1.50}
+_VAL_E = {"H": 1, "Be": 2, "B": 3, "Al": 3, "Ga": 3, "C": 4, "Si": 4, "Ge": 4, "Sn": 4, "N": 5, "P": 5, "As": 5, "Sb": 5,
+          "O": 6, "S": 6, "Se": 6, "Te": 6, "F": 7, "Cl": 7, "Br": 7, "I": 7, "Kr": 8, "Xe": 8, "Rn": 8}
+_LIG_E = {"H": 1, "F": 1, "Cl": 1, "Br": 1, "I": 1, "O": 2, "S": 2, "Se": 2, "N": 3}    # electrons the central atom gives each bond
+_ENEG = {"H": 2.2, "Be": 1.57, "B": 2.04, "C": 2.55, "N": 3.04, "O": 3.44, "F": 3.98, "Al": 1.61, "Si": 1.9, "P": 2.19, "S": 2.58,
+         "Cl": 3.16, "Ga": 1.81, "Ge": 2.01, "As": 2.18, "Se": 2.55, "Br": 2.96, "Kr": 3.0, "Sn": 1.96, "Sb": 2.05, "Te": 2.1,
+         "I": 2.66, "Xe": 2.6, "Rn": 2.2}
+_VSEPR_SHAPE = {(2, 0): "linear", (3, 0): "trigonal planar", (3, 1): "bent", (4, 0): "tetrahedral", (4, 1): "trigonal pyramidal",
+                (4, 2): "bent", (5, 0): "trigonal bipyramidal", (5, 1): "see-saw", (5, 2): "T-shaped", (5, 3): "linear",
+                (6, 0): "octahedral", (6, 1): "square pyramidal", (6, 2): "square planar", (7, 0): "pentagonal bipyramidal",
+                (7, 1): "pentagonal pyramidal", (7, 2): "pentagonal planar"}
+
+def _v_add(a, b): return [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+def _v_sub(a, b): return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+def _v_mul(a, k): return [a[0] * k, a[1] * k, a[2] * k]
+def _v_dot(a, b): return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+def _v_cross(a, b): return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+def _v_len(a): return math.sqrt(_v_dot(a, a))
+def _v_unit(a):
+    L = _v_len(a)
+    return [a[0] / L, a[1] / L, a[2] / L] if L > 1e-9 else None
+
+def _sym_formula_charge(text: str):
+    """'SO4^2-', 'NH4+', 'XeF4', 'SO4 2-' → ('SO4', -2) etc."""
+    m = re.match(r"^\s*((?:[A-Z][a-z]?\d{0,2})+)\s*(?:\^?\(?\s*(\d?)\s*([+\-−])\s*\)?)?\s*$", text or "")
+    if not m: return None, 0
+    q = 0
+    if m.group(3): q = (int(m.group(2) or 1)) * (1 if m.group(3) == "+" else -1)
+    return m.group(1), q
+
+def _vsepr_geom(formula: str, charge: int = 0):
+    """AXnEm species — one central atom with every other atom bonded to it — at their ideal VSEPR positions."""
+    parts = re.findall(r"([A-Z][a-z]?)(\d*)", formula or "")
+    cnt = OrderedDict()
+    for e, n in parts: cnt[e] = cnt.get(e, 0) + int(n or 1)
+    if not cnt or any(e not in _VAL_E for e in cnt): return None
+    tot = sum(cnt.values())
+    if tot == 2:                                                      # diatomic: HCl, N2, CO …
+        e = list(cnt.elements()) if hasattr(cnt, "elements") else [x for x, n in cnt.items() for _ in range(n)]
+        a, b = e[0], e[-1]; d = _COV_R.get(a, 1) + _COV_R.get(b, 1)
+        return {"atoms": [(a, [0, 0, d / 2]), (b, [0, 0, -d / 2])], "bonds": [(0, 1, 1)], "lps": [], "shape": "linear"}
+    cands = [e for e, n in cnt.items() if n == 1 and e != "H"]
+    if not cands and len(cnt) == 1 and 3 <= tot <= 4: cands = list(cnt)          # O₃, I₃⁻, N₃⁻: one of them is the centre
+    if not cands or tot > 8: return None
+    A = min(cands, key=lambda e: _ENEG.get(e, 3))
+    ligs = [e for e, n in cnt.items() for _ in range(n)]
+    ligs.remove(A)
+    if any(l not in _LIG_E for l in ligs): return None
+    n = len(ligs)
+    lp = max(0, _VAL_E[A] - charge - sum(_LIG_E[l] for l in ligs)) // 2
+    if A == "H": return None
+    sn = min(7, n + lp); lp = sn - n
+    if sn < 2 or (sn, lp) not in _VSEPR_SHAPE: return None
+    s3, r2 = math.sqrt(3), math.sqrt(.5)
+    eq = lambda k, z=0: [[math.cos(2 * math.pi * i / k + math.pi / 2), math.sin(2 * math.pi * i / k + math.pi / 2), z] for i in range(k)]
+    T = {2: [[0, 0, 1], [0, 0, -1]], 3: eq(3), 4: [[0, 0, 1], [2 * math.sqrt(2) / 3, 0, -1 / 3], [-math.sqrt(2) / 3, math.sqrt(6) / 3, -1 / 3], [-math.sqrt(2) / 3, -math.sqrt(6) / 3, -1 / 3]],
+         5: eq(3) + [[0, 0, 1], [0, 0, -1]], 6: [[0, 0, 1], [0, 0, -1], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0]],
+         7: [[0, 0, 1], [0, 0, -1]] + eq(5)}[sn]
+    # lone pairs: equatorial in a trigonal bipyramid, trans (top and bottom) in an octahedron, on top otherwise
+    lp_pos = {5: [0, 1, 2], 6: [0, 1], 7: [0, 1]}.get(sn, list(range(len(T))))[:lp]
+    free = [i for i in range(len(T)) if i not in lp_pos]
+    # like ligands opposite each other (trans-SF4Cl2-type), the most electronegative ones axial in a trigonal bipyramid
+    ligs.sort(key=lambda e: (-ligs.count(e), -_ENEG.get(e, 0), e))
+    if sn == 5:
+        axial = [i for i in free if i in (3, 4)]; equat = [i for i in free if i not in (3, 4)]
+        by = sorted(ligs, key=lambda e: -_ENEG.get(e, 0))
+        order = axial + equat; ligs = by
+        free = order
+    elif sn == 6:
+        pairs = [(0, 1), (2, 3), (4, 5)]
+        free = [i for p in pairs for i in p if i in free]
+    atoms = [(A, [0.0, 0.0, 0.0])]
+    for l, i in zip(ligs, free):
+        d = _COV_R.get(A, 1) + _COV_R.get(l, .7) - (.12 if _LIG_E[l] >= 2 and A not in ("H",) else 0)
+        atoms.append((l, _v_mul(T[i], d)))
+    bonds = [(0, i, 2 if _LIG_E[atoms[i][0]] == 2 and _VAL_E[A] >= 4 else 1) for i in range(1, len(atoms))]
+    lps = [_v_mul(T[i], .85) for i in lp_pos]
+    return {"atoms": atoms, "bonds": bonds, "lps": lps, "shape": _VSEPR_SHAPE[(sn, lp)], "central": A}
+
+def _rdkit_geom(smiles: str, optical: bool = False):
+    """A real 3D structure from RDKit (if it is installed): several conformers, the most stable one kept.
+    For optical activity the most SYMMETRIC low-energy conformer is kept (a meso compound shows its plane / centre),
+    with the stereocentres and the mirror-image test (is the mirror image the same molecule?)."""
+    try:
+        from rdkit import Chem
+        from rdkit.Chem import AllChem
+    except Exception:
+        return None
+    try:
+        m = Chem.MolFromSmiles(smiles)
+        if m is None: return None
+        m = Chem.AddHs(m)
+        if m.GetNumAtoms() > 60 or m.GetNumAtoms() < 1: return None
+        star = _star_vsepr(m)
+        if star: return star
+        ps = AllChem.ETKDGv3(); ps.randomSeed = 11
+        cids = list(AllChem.EmbedMultipleConfs(m, numConfs=30 if optical else 12, params=ps))
+        if not cids: return None
+        al = m.GetSubstructMatches(Chem.MolFromSmarts("[#6]=[#6;X2]=[#6]"))
+        try:
+            res = AllChem.MMFFOptimizeMoleculeConfs(m, maxIters=2000)
+        except Exception:
+            res = AllChem.UFFOptimizeMoleculeConfs(m, maxIters=2000)
+        en = [(r[1] if r and r[0] == 0 else (r[1] if r else 0)) for r in res] if res else [0] * len(cids)
+        if al:                      # allenes (C=C=C): force fields flatten them, but the two ends are really at 90° — the twist that
+            try:                    # makes 1,3-disubstituted allenes chiral. Re-polish each shape with that twist held.
+                from rdkit.Chem import rdForceFieldHelpers as _FH
+                props = AllChem.MMFFGetMoleculeProperties(m)
+                for k, cid in enumerate(cids):
+                    ff = AllChem.MMFFGetMoleculeForceField(m, props, confId=cid) if props else AllChem.UFFGetMoleculeForceField(m, confId=cid)
+                    for a_, b_, c_ in al:
+                        xa = [n.GetIdx() for n in m.GetAtomWithIdx(a_).GetNeighbors() if n.GetIdx() != b_]
+                        xc = [n.GetIdx() for n in m.GetAtomWithIdx(c_).GetNeighbors() if n.GetIdx() != b_]
+                        if xa and xc:
+                            if props: ff.MMFFAddTorsionConstraint(xa[0], a_, c_, xc[0], False, 90.0, 90.0, 1e4)
+                            else: ff.UFFAddTorsionConstraint(xa[0], a_, c_, xc[0], False, 90.0, 90.0, 1e4)
+                    ff.Minimize(maxIts=2000)
+                    if k < len(en): en[k] = ff.CalcEnergy()
+            except Exception as e:
+                print(f"[symmetry] allene: {e}")
+        emin = min(en) if en else 0
+        best = None
+        for k, cid in enumerate(cids):
+            conf = m.GetConformer(cid)
+            atoms = [(a.GetSymbol(), list(conf.GetAtomPosition(a.GetIdx()))) for a in m.GetAtoms()]
+            S_ = find_symmetry(atoms, .25) if len(atoms) <= 30 else {"planes": [], "centre": False}
+            nsym = len(S_["planes"]) + (1 if S_["centre"] else 0)
+            e_ = en[k] if k < len(en) else 0
+            if optical: key = (0 if nsym and e_ - emin < 6 else 1, round(e_, 1) - 0.4 * nsym)
+            else: key = (0, round(e_, 1) - 0.4 * nsym)        # most stable; a near-tie goes to the more symmetric one
+            if best is None or key < best[0]: best = (key, atoms, cid)
+        bonds = [(b.GetBeginAtomIdx(), b.GetEndAtomIdx(), int(round(b.GetBondTypeAsDouble())) or 1) for b in m.GetBonds()]
+        out = {"atoms": best[1], "bonds": bonds, "lps": [], "shape": ""}
+        try:                                                # stereocentres + "is the mirror image the same molecule?"
+            Chem.AssignStereochemistryFrom3D(m, confId=best[2])
+            cc = Chem.FindMolChiralCenters(m, includeUnassigned=True, useLegacyImplementation=False)
+            out["chiral"] = [i for i, _ in cc]
+            mir = Chem.Mol(m)
+            for a in mir.GetAtoms():
+                t = a.GetChiralTag()
+                if t == Chem.ChiralType.CHI_TETRAHEDRAL_CW: a.SetChiralTag(Chem.ChiralType.CHI_TETRAHEDRAL_CCW)
+                elif t == Chem.ChiralType.CHI_TETRAHEDRAL_CCW: a.SetChiralTag(Chem.ChiralType.CHI_TETRAHEDRAL_CW)
+            out["mirror_same"] = Chem.MolToSmiles(Chem.RemoveHs(m)) == Chem.MolToSmiles(Chem.RemoveHs(mir))
+        except Exception as e:
+            print(f"[symmetry] stereo: {e}")
+        return out
+    except Exception as e:
+        print(f"[symmetry] rdkit: {e}"); return None
+
+def _star_vsepr(m):
+    """RDKit molecule shaped like AXn (SF6, PCl5, NH4⁺): VSEPR places it exactly (force fields do not know hypervalent atoms)."""
+    if m.GetNumAtoms() > 8: return None
+    deg = [a.GetDegree() for a in m.GetAtoms()]
+    c = [i for i, d in enumerate(deg) if d == m.GetNumAtoms() - 1]
+    if m.GetNumAtoms() < 3 or not c or sum(deg) != 2 * (m.GetNumAtoms() - 1): return None
+    f = "".join(a.GetSymbol() for a in m.GetAtoms())
+    q = sum(a.GetFormalCharge() for a in m.GetAtoms())
+    return _vsepr_geom(f, q)
+
+def _sdf_geom(txt: str):
+    lines = (txt or "").splitlines()
+    if len(lines) < 5: return None
+    try:
+        na, nb = int(lines[3][:3]), int(lines[3][3:6])
+        atoms = []
+        for ln in lines[4:4 + na]:
+            x, y, z, el = float(ln[0:10]), float(ln[10:20]), float(ln[20:30]), ln[31:34].strip()
+            atoms.append((el, [x, y, z]))
+        bonds = [(int(ln[0:3]) - 1, int(ln[3:6]) - 1, int(ln[6:9])) for ln in lines[4 + na:4 + na + nb]]
+        if not atoms or all(abs(a[1][2]) < 1e-4 for a in atoms) and len(atoms) > 3: return None   # a flat 2D record, not 3D
+        return {"atoms": atoms, "bonds": bonds, "lps": [], "shape": ""}
+    except Exception:
+        return None
+
+_SYM_GEOM_CACHE: "OrderedDict[str, dict | None]" = OrderedDict()
+def _pubchem_geom(name: str = "", smiles: str = ""):
+    """PubChem's 3D conformer, by name or by SMILES (cached)."""
+    key = (name or smiles).lower()[:80]
+    if key in _SYM_GEOM_CACHE: return _SYM_GEOM_CACHE[key]
+    g = None
+    try:
+        if smiles: url = "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/smiles/" + quote(smiles, safe="") + "/SDF?record_type=3d"
+        else: url = "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/" + quote(name) + "/SDF?record_type=3d"
+        r = HTTP.get(url, timeout=6)
+        if r.status_code == 200: g = _sdf_geom(r.text)
+        if g and len(g["atoms"]) <= 8:                    # hypervalent / AXn species: VSEPR is exact
+            c = [i for i in range(len(g["atoms"])) if sum(1 for b in g["bonds"] if i in b[:2]) == len(g["atoms"]) - 1]
+            if c: g = _vsepr_geom("".join(a[0] for a in g["atoms"])) or g
+    except Exception as e:
+        print(f"[symmetry] pubchem: {e}")
+    _SYM_GEOM_CACHE[key] = g
+    while len(_SYM_GEOM_CACHE) > 200: _SYM_GEOM_CACHE.popitem(last=False)
+    return g
+
+def molecule_geometry(text: str, optical: bool = False):
+    """Any molecule — a formula (SF6, XeF4, SO4^2-), a name (benzene, trans-2-butene) or a SMILES — as 3D atoms and bonds."""
+    t = str(text or "").strip()
+    if not t: return None
+    f, q = _sym_formula_charge(t)
+    if f:
+        g = _vsepr_geom(f, q)
+        if g: return g
+    sm = t if (_smiles_ok(t) and not re.search(r"[a-z]{4,}", t)) else smiles_for(t)
+    if sm:
+        g = _rdkit_geom(sm, optical) or _pubchem_geom(smiles=sm)
+        if g: return g
+    if not f and re.search(r"[a-z]{3,}", t): return _pubchem_geom(name=t)
+    return None
+
+def _jacobi3(M):
+    """Eigenvectors of a symmetric 3×3 matrix (principal axes)."""
+    A = [r[:] for r in M]; V = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+    for _ in range(40):
+        p, q_ = max(((0, 1), (0, 2), (1, 2)), key=lambda t: abs(A[t[0]][t[1]]))
+        if abs(A[p][q_]) < 1e-12: break
+        th = .5 * math.atan2(2 * A[p][q_], A[q_][q_] - A[p][p]); c, s = math.cos(th), math.sin(th)
+        for k in range(3):
+            akp, akq = A[k][p], A[k][q_]; A[k][p], A[k][q_] = c * akp - s * akq, s * akp + c * akq
+        for k in range(3):
+            apk, aqk = A[p][k], A[q_][k]; A[p][k], A[q_][k] = c * apk - s * aqk, s * apk + c * aqk
+        for k in range(3):
+            vkp, vkq = V[k][p], V[k][q_]; V[k][p], V[k][q_] = c * vkp - s * vkq, s * vkp + c * vkq
+    return [[V[0][i], V[1][i], V[2][i]] for i in range(3)], [A[i][i] for i in range(3)]
+
+def find_symmetry(atoms, tol: float = .2):
+    """Every mirror plane and the centre of symmetry of a set of atoms (element, [x, y, z]) — found by TESTING:
+    a plane / the centre counts only if reflecting / inverting sends every atom onto an identical atom."""
+    n = len(atoms)
+    w = [ATW.get(a[0], 1.0) if a[0] in ATW else 1.0 for a in atoms]
+    W = sum(w) or 1
+    com = [sum(w[i] * atoms[i][1][k] for i in range(n)) / W for k in range(3)]
+    R = [_v_sub(a[1], com) for a in atoms]
+    E = [a[0] for a in atoms]
+    by_el = {}
+    for i, e in enumerate(E): by_el.setdefault(e, []).append(i)
+    def image(T):
+        """the atom each atom lands on, or None at the first atom with no identical partner there"""
+        out = []
+        for i in range(n):
+            p = T(R[i]); best, bd = None, tol
+            for j in by_el[E[i]]:
+                d = _v_len(_v_sub(p, R[j]))
+                if d < bd: best, bd = j, d
+            if best is None: return None, i, p
+            out.append(best)
+        return out, None, None
+    size = max([_v_len(r) for r in R] + [1e-6])
+    # linear: every atom on one line
+    axis = None
+    far = max(range(n), key=lambda i: _v_len(R[i])) if n else 0
+    if n >= 2 and _v_len(R[far]) > 1e-6:
+        u = _v_unit(R[far])
+        if all(_v_len(_v_cross(R[i], u)) < tol for i in range(n)): axis = u
+    inv, bad_i, bad_p = image(lambda p: _v_mul(p, -1))
+    if inv is None:                                               # show the clearest failure: the atom farthest from the centre
+        for i in sorted(range(n), key=lambda i: -_v_len(R[i])):
+            p = _v_mul(R[i], -1)
+            if not any(_v_len(_v_sub(p, R[j])) < tol for j in by_el[E[i]]): bad_i, bad_p = i, p; break
+    res = {"com": com, "R": R, "linear": axis is not None, "axis": axis, "centre": inv is not None,
+           "inv": inv, "inv_bad": None if inv else (bad_i, bad_p), "planes": [], "planar": None, "fail": None, "size": size}
+    # candidate normals
+    cand = []
+    def add(v):
+        u = _v_unit(v)
+        if not u: return
+        if u[0] < -1e-9 or (abs(u[0]) < 1e-9 and (u[1] < -1e-9 or (abs(u[1]) < 1e-9 and u[2] < 0))): u = _v_mul(u, -1)
+        cand.append(u)
+    I = [[0.0] * 3 for _ in range(3)]
+    for i in range(n):
+        x, y, z = R[i]; m_ = w[i]
+        I[0][0] += m_ * (y * y + z * z); I[1][1] += m_ * (x * x + z * z); I[2][2] += m_ * (x * x + y * y)
+        I[0][1] -= m_ * x * y; I[0][2] -= m_ * x * z; I[1][2] -= m_ * y * z
+    I[1][0], I[2][0], I[2][1] = I[0][1], I[0][2], I[1][2]
+    axes, _ = _jacobi3(I)
+    for a in axes: add(a)
+    big = [i for i in range(n) if _v_len(R[i]) > tol * .5]
+    for e, ids in by_el.items():                                  # the plane half-way between two identical atoms
+        for x in range(len(ids)):
+            for y in range(x + 1, len(ids)):
+                i, j = ids[x], ids[y]
+                if abs(_v_len(R[i]) - _v_len(R[j])) < tol: add(_v_sub(R[i], R[j]))
+    for x in range(len(big)):                                     # a plane through the centre and two atoms
+        for y in range(x + 1, len(big)):
+            add(_v_cross(R[big[x]], R[big[y]]))
+    for a in axes:
+        for i in big: add(_v_cross(a, R[i]))
+    # planar molecule: the molecular plane
+    if n >= 3 and axis is None:
+        for a in axes:
+            if all(abs(_v_dot(r, a)) < tol for r in R): res["planar"] = a
+    seen, best_fail = [], (-1, None)
+    for u in cand:
+        if any(abs(_v_dot(u, s)) > .9995 for s in seen): continue
+        seen.append(u)
+        if len(seen) > 4000: break
+        img, bi, bp = image(lambda p, u=u: _v_sub(p, _v_mul(u, 2 * _v_dot(p, u))))
+        if img is not None:
+            sw = sorted({tuple(sorted((i, img[i]))) for i in range(n) if img[i] != i})
+            v = [0.0, 0.0, 0.0]                           # refine: the exact normal is the mean direction joining each mirror pair
+            for i, j in sw:
+                d = _v_sub(R[i], R[j]); v = _v_add(v, d if _v_dot(d, u) >= 0 else _v_mul(d, -1))
+            u2 = _v_unit(v) if sw else u
+            if u2 and _v_dot(u2, u) > .95: u = u2
+            if any(abs(_v_dot(u, p["n"])) > .985 for p in res["planes"]): continue     # the same plane found twice
+            inpl = [i for i in range(n) if abs(_v_dot(R[i], u)) < tol]
+            res["planes"].append({"n": u, "in": inpl, "swap": sw})
+        else:
+            k_ok = sum(1 for i in range(n) if abs(_v_dot(R[i], u)) < tol)
+            if k_ok > best_fail[0]: best_fail = (k_ok, (u, bi, bp))
+    if axis is not None:                                          # a line: every plane containing it is a mirror plane
+        res["planes"] = [p for p in res["planes"] if abs(_v_dot(p["n"], axis)) > .999]   # keep only the perpendicular one (σh)
+    res["fail"] = best_fail[1]
+    res["sn"] = None
+    if not res["planes"] and not res["centre"] and axis is None and n >= 4:
+        dirs = [a for a in axes] + [_v_unit(R[i]) for i in big] + \
+               [_v_unit(_v_add(R[i], R[j])) for x, i in enumerate(big) for j in big[x + 1:] if E[i] == E[j]]
+        tried = []
+        for ax in dirs:
+            if not ax or any(abs(_v_dot(ax, t)) > .999 for t in tried): continue
+            tried.append(ax)
+            for m_ in (4, 6, 8):
+                th = 2 * math.pi / m_; c_, s_ = math.cos(th), math.sin(th)
+                def S_n(p, ax=ax, c_=c_, s_=s_):
+                    par = _v_mul(ax, _v_dot(p, ax)); per = _v_sub(p, par); w_ = _v_cross(ax, per)
+                    rot = _v_add(_v_mul(per, c_), _v_mul(w_, s_))
+                    return _v_sub(rot, par)                # rotate, then reflect through the plane at right angles
+                if image(S_n)[0] is not None: res["sn"] = (m_, ax); break
+            if res["sn"] or len(tried) > 300: break
+    # the molecular plane first, then planes holding most atoms
+    res["planes"].sort(key=lambda p: (-(len(p["in"]) == n), -len(p["in"])))
+    return res
+
+def _adjacency(n, bonds):
+    adj = [[] for _ in range(n)]
+    for b in bonds or []:
+        i, j = b[0], b[1]
+        if 0 <= i < n and 0 <= j < n: adj[i].append(j); adj[j].append(i)
+    return adj
+
+def _branch(atoms, adj, centre, start):
+    """The atoms of the group attached to 'centre' through 'start'."""
+    seen, st = {centre, start}, [start]
+    while st:
+        x = st.pop()
+        for y in adj[x]:
+            if y not in seen: seen.add(y); st.append(y)
+    seen.discard(centre); return seen
+
+def _group_name(atoms, idx) -> str:
+    """CH3, C2H5, OH, COOH, NH2, CHO, CN … for a group of atoms."""
+    cnt = {}
+    for i in idx: cnt[atoms[i][0]] = cnt.get(atoms[i][0], 0) + 1
+    key = tuple(sorted(cnt.items()))
+    named = {(("H", 1), ("O", 1)): "OH", (("C", 1), ("H", 1), ("O", 2)): "COOH", (("H", 2), ("N", 1)): "NH2",
+             (("C", 1), ("H", 1), ("O", 1)): "CHO", (("C", 1), ("N", 1)): "CN", (("H", 1),): "H", (("H", 1), ("S", 1)): "SH",
+             (("C", 1), ("H", 3), ("O", 1)): "OCH3"}
+    if key in named: return named[key]
+    order = (["C", "H"] if "C" in cnt else []) + sorted(e for e in cnt if e not in ("C", "H") or "C" not in cnt)
+    sub = str.maketrans("0123456789", "₀₁₂₃₄₅₆₇₈₉")
+    return "".join(e + (str(cnt[e]).translate(sub) if cnt[e] > 1 else "") for e in order if e in cnt)
+
+def _chiral_centres_graph(atoms, bonds):
+    """Stereocentres without RDKit: an atom with four bonded groups that are all different (compared as whole branches)."""
+    n = len(atoms); adj = _adjacency(n, bonds)
+    rank = [atoms[i][0] for i in range(n)]
+    for _ in range(8):                                   # refine labels by neighbourhoods (Morgan-style)
+        rank = [rank[i] + "(" + ",".join(sorted(rank[j] for j in adj[i])) + ")" for i in range(n)]
+        uniq = {r: k for k, r in enumerate(sorted(set(rank)))}; rank = [str(uniq[r]) for r in rank]
+    out = []
+    for i in range(n):
+        if atoms[i][0] not in ("C", "Si", "N", "P", "S") or len(adj[i]) != 4: continue
+        sig = []
+        for j in adj[i]:
+            br = _branch(atoms, adj, i, j)
+            sig.append(tuple(sorted(rank[x] for x in br)) + (rank[j],))
+        if len(set(sig)) == 4: out.append(i)
+    return out
+
+_OPT_RE = re.compile(r"\b(optical(ly)? (in)?activ\w*|optical activity|optical isomer\w*|chiral\w*|achiral\w*|chirality|enantiomer\w*|"
+                     r"meso\b|meso[- ]compounds?|superimposable|non[- ]?superimposable|stereocent(re|er)s?|asymmetric (carbon|centre|center)s?|"
+                     r"rotat\w* (the )?plane[- ]polari[sz]ed light|plane[- ]polari[sz]ed)\b", re.I)
+
+# ── turning a structure + its symmetry into a narrated 3D animation ──
+_SYM_COLS = ["blue", "orange", "purple", "green", "red", "teal", "blue", "orange", "purple", "green", "red", "teal", "blue", "orange", "purple"]
+
+def _sym_names(atoms):
+    cnt, out = {}, []
+    for e, _ in atoms:
+        cnt[e] = cnt.get(e, 0) + 1; out.append(f"{e}{cnt[e]}")
+    single = {e for e, c in cnt.items() if c == 1}
+    return [x if x.rstrip("0123456789") not in single else x.rstrip("0123456789") for x in out]
+
+def _sym_pretty(t: str) -> str:
+    f, q = _sym_formula_charge(t)
+    if not f: return t
+    s = f.translate(str.maketrans("0123456789", "₀₁₂₃₄₅₆₇₈₉"))
+    if q: s += ("" if abs(q) == 1 else str(abs(q))).translate(str.maketrans("0123456789", "⁰¹²³⁴⁵⁶⁷⁸⁹")) + ("⁺" if q > 0 else "⁻")
+    return s
+
+def _list_say(xs, k=4):
+    xs = list(xs)
+    if len(xs) <= k: return ", ".join(xs[:-1]) + (" and " if len(xs) > 1 else "") + xs[-1] if xs else ""
+    return ", ".join(xs[:k]) + f" and {len(xs) - k} more"
+
+def symmetry_scene(targets, q: str = "", is_solid: bool = False, optical: bool = False) -> dict | None:
+    """targets: [{'name', 'atoms':[(el,[x,y,z])], 'bonds':[(i,j,order)], 'lps':[...], 'shape', 'mesh':{verts,faces}?, 'tol'}]."""
+    targets = [t for t in targets if t and t.get("atoms")][:4]
+    if not targets: return None
+    objs, steps, board, answers, explain = [], [], [], [], []
+    want_c = bool(re.search(r"cent(re|er) of (symmetry|inversion)|inversion|point of symmetry|symmetry elements?|elements? of symmetry", q, re.I))
+    want_p = bool(re.search(r"planes?|mirror|reflection|σ|sigma|symmetry elements?|elements? of symmetry", q, re.I)) or not want_c
+    multi = len(targets) > 1                       # several molecules: each in turn at the centre, the others hidden
+    optical = optical and not is_solid
+    if optical: want_c = want_p = True             # optical activity is decided by the planes AND the centre
+    allhide, halfop, body, opv = [], set(), {}, {}
+    for k, T in enumerate(targets):
+        atoms = T["atoms"]
+        if len(atoms) > 40: return None
+        S = find_symmetry(atoms, T.get("tol", .2))
+        size = S["size"] or 1
+        sc = 1.65 / size if size > 1e-6 else 1
+        ox = [0, 0, 0]
+        n0 = len(objs)
+        P = lambda r: [round(ox[0] + r[0] * sc, 4), round(ox[1] + r[1] * sc, 4), round(ox[2] + r[2] * sc, 4)]
+        names = _sym_names(atoms) if not is_solid else [f"V{i+1}" for i in range(len(atoms))]
+        lab = len(atoms) <= 14 and not is_solid
+        pid = f"m{k}"
+        name = T["name"]; pretty = _sym_pretty(name) if not is_solid else name
+        if is_solid and T.get("mesh"):
+            objs.append({"id": f"{pid}sol", "type": "mesh", "c": ox, "verts": [P(r) for r in S["R"]], "faces": T["mesh"]["faces"],
+                         "color": "teal", "opacity": .35, "names": [name]})
+            objs[-1]["c"] = [0, 0, 0]
+            for i, r in enumerate(S["R"]):
+                objs.append({"id": f"{pid}v{i}", "type": "point", "c": P(r), "color": "teal", "opacity": .9,
+                             **({"label": f"V{i+1}"} if len(atoms) <= 12 else {})})
+        else:
+            hr = max(.16, min(.3, .3 * sc)); xr = max(.24, min(.42, .42 * sc))
+            for i, (e, _) in enumerate(atoms):
+                o = {"id": f"{pid}a{i}", "type": "atom", "c": P(S["R"][i]), "el": e, "r": round(hr if e == "H" else xr, 3), "names": [names[i], e]}
+                if lab and (e != "H" or len(atoms) <= 8): o["label"] = names[i]       # crowded molecules: heavy atoms only
+                objs.append(o)
+            for b in T.get("bonds") or []:
+                i, j, o_ = b
+                if 0 <= i < len(atoms) and 0 <= j < len(atoms):
+                    objs.append({"id": f"{pid}b{i}_{j}", "type": "bond", "a": P(S["R"][i]), "b": P(S["R"][j]), "order": max(1, min(3, o_ or 1))})
+            for li, lp in enumerate(T.get("lps") or []):
+                objs.append({"id": f"{pid}l{li}", "type": "sphere", "c": P(_v_sub(lp, S["com"])), "r": .2, "color": "pink", "opacity": .55, "names": ["lone pair"]})
+        Wp = round(2 * 1.65 + .9, 2)
+        hr = max(.16, min(.3, .3 * sc)); xr = max(.24, min(.42, .42 * sc))
+        planes = S["planes"][:15]
+        pids = []
+        ext = []
+        if S["linear"]:                                    # draw two of the infinitely many planes that contain the axis
+            ax = S["axis"]; perp = _v_unit(_v_cross(ax, [1, 0, 0])) or _v_unit(_v_cross(ax, [0, 1, 0]))
+            p2 = _v_unit(_v_cross(ax, perp))
+            for j, nn in enumerate((perp, p2, _v_unit(_v_add(perp, p2)))):
+                objs.append({"id": f"{pid}x{j}", "type": "plane", "normal": [round(x, 5) for x in nn], "c": ox, "w": Wp, "color": _SYM_COLS[j], "opacity": 0})
+                ext.append(f"{pid}x{j}")
+        for j, pl in enumerate(planes):
+            objs.append({"id": f"{pid}p{j}", "type": "plane", "normal": [round(x, 5) for x in pl["n"]], "c": ox, "w": Wp,
+                         "color": _SYM_COLS[(j + len(ext)) % len(_SYM_COLS)], "opacity": 0})
+            pids.append(f"{pid}p{j}")
+        cid = f"{pid}i"
+        objs.append({"id": cid, "type": "point", "c": ox, "color": "red", "opacity": 0, "label": "i (centre)"})
+        cen_ids = [cid]
+        if S["centre"]:
+            prs = sorted({tuple(sorted((i, S["inv"][i]))) for i in range(len(atoms)) if S["inv"][i] != i}, key=lambda t: -_v_len(S["R"][t[0]]))[:4]
+            for a_, b_ in prs:
+                objs.append({"id": f"{pid}c{a_}_{b_}", "type": "line", "a": P(S["R"][a_]), "b": P(S["R"][b_]), "color": "red", "dash": True, "opacity": 0})
+                cen_ids.append(f"{pid}c{a_}_{b_}")
+        else:
+            bi, bp = S["inv_bad"] if S["inv_bad"] else (None, None)
+            if bi is not None:
+                objs.append({"id": f"{pid}g", "type": "sphere", "c": P(bp), "r": .2, "color": "red", "opacity": 0, "names": ["empty point"]})
+                objs.append({"id": f"{pid}gl", "type": "line", "a": P(S["R"][bi]), "b": P(bp), "color": "red", "dash": True, "opacity": 0})
+                cen_ids += [f"{pid}g", f"{pid}gl"]
+        star_ids, mir_ids = [], []
+        if optical:
+            ch = T.get("chiral")
+            if ch is None: ch = _chiral_centres_graph(atoms, T.get("bonds") or [])
+            T["_chiral"] = [i for i in ch if 0 <= i < len(atoms)]
+            achiral = bool(planes or S["centre"] or S["linear"] or S.get("sn"))
+            if not achiral and T.get("mirror_same") is True and T["_chiral"]:
+                achiral = True                              # meso: the mirror image IS the same molecule (another conformer shows its plane)
+            T["_achiral"] = achiral
+            for i in T["_chiral"]:
+                pos = S["R"][i]
+                objs.append({"id": f"{pid}s{i}", "type": "sphere", "c": P(pos), "r": .58, "color": "orange", "opacity": 0, "names": [names[i] + "*"]})
+                objs.append({"id": f"{pid}t{i}", "type": "label", "c": P(_v_add(pos, [0, 0, .75 / sc])), "text": f"{names[i]}* chiral", "color": "orange", "opacity": 0})
+                star_ids += [f"{pid}s{i}", f"{pid}t{i}"]; opv[f"{pid}s{i}"] = .3
+            mv, back = [], []
+            if not achiral and not multi:
+                # its mirror image: a hidden copy sits on the molecule; in the mirror step the molecule slides left and the copy
+                # slides out to the right as its reflection in a mirror between them — they can never be laid on each other
+                d = 1.65 + .45
+                L_ = lambda r: (lambda p_: [round(p_[0] - d, 4), p_[1], p_[2]])(P(r))
+                M = lambda r: (lambda p_: [round(d - p_[0], 4), p_[1], p_[2]])(P(r))
+                mir_ids.append(f"{pid}Mp")
+                objs.append({"id": f"{pid}Mp", "type": "plane", "normal": [1, 0, 0], "c": [0, 0, 0], "w": Wp, "color": "teal", "opacity": 0})
+                opv[f"{pid}Mp"] = .3
+                for i, (e, _) in enumerate(atoms):
+                    objs.append({"id": f"{pid}Ma{i}", "type": "atom", "c": P(S["R"][i]), "el": e, "r": round(hr if e == "H" else xr, 3), "opacity": 0})
+                    mir_ids.append(f"{pid}Ma{i}")
+                    mv += [{"id": f"{pid}a{i}", "c": L_(S["R"][i])}, {"id": f"{pid}Ma{i}", "c": M(S["R"][i])}]
+                    back += [{"id": f"{pid}a{i}", "c": P(S["R"][i])}, {"id": f"{pid}Ma{i}", "c": P(S["R"][i])}]
+                for b in T.get("bonds") or []:
+                    i, j, o_ = b
+                    if 0 <= i < len(atoms) and 0 <= j < len(atoms):
+                        objs.append({"id": f"{pid}Mb{i}_{j}", "type": "bond", "a": P(S["R"][i]), "b": P(S["R"][j]), "order": max(1, min(3, o_ or 1)), "opacity": 0})
+                        mir_ids.append(f"{pid}Mb{i}_{j}")
+                        mv += [{"id": f"{pid}b{i}_{j}", "a": L_(S["R"][i]), "b": L_(S["R"][j])}, {"id": f"{pid}Mb{i}_{j}", "a": M(S["R"][i]), "b": M(S["R"][j])}]
+                        back += [{"id": f"{pid}b{i}_{j}", "a": P(S["R"][i]), "b": P(S["R"][j])}, {"id": f"{pid}Mb{i}_{j}", "a": P(S["R"][i]), "b": P(S["R"][j])}]
+                for i in T["_chiral"]:
+                    pos = S["R"][i]
+                    mv += [{"id": f"{pid}s{i}", "c": L_(pos)}, {"id": f"{pid}t{i}", "c": L_(_v_add(pos, [0, 0, .75 / sc]))}]
+                    back += [{"id": f"{pid}s{i}", "c": P(pos)}, {"id": f"{pid}t{i}", "c": P(_v_add(pos, [0, 0, .75 / sc]))}]
+            T["_mv"], T["_back"] = mv, back
+        T["_star"], T["_mir"] = star_ids, mir_ids
+        fail_id = None
+        if not planes and not S["linear"] and S["fail"]:
+            u, bi, bp = S["fail"]
+            fail_id = f"{pid}f"
+            objs.append({"id": fail_id, "type": "plane", "normal": [round(x, 5) for x in u], "c": ox, "w": Wp, "color": "red", "opacity": 0})
+            objs.append({"id": f"{pid}fg", "type": "sphere", "c": P(_v_sub(bp, [0, 0, 0])), "r": .2, "color": "red", "opacity": 0})
+        body[k] = [o["id"] for o in objs[n0:] if o["type"] in ("atom", "bond", "mesh", "point", "sphere") and o["id"] not in cen_ids
+                   and not o["id"].startswith(pid + "f") and o["id"] not in star_ids and o["id"] not in mir_ids]
+        if multi and k > 0:
+            for o in objs[n0:]:
+                if o["id"] in body[k]: o["opacity"] = 0
+        mine = pids + ext + cen_ids + ([fail_id, f"{pid}fg"] if fail_id else []) + star_ids + mir_ids
+        allhide += mine
+        halfop.update(pids + ext + ([fail_id] if fail_id else []))
+        T["_S"], T["_pids"], T["_ext"], T["_cen"], T["_fail"], T["_names"], T["_pretty"], T["_mine"], T["_ox"] = S, pids, ext, cen_ids, fail_id, names, pretty, mine, ox
+    allhide_all = allhide
+    cur = [0]
+    def mk(ids, yaw, pitch, target, extra=None, zoom=None):
+        st = [{"id": x, "opacity": (opv.get(x, .5 if x in halfop else 1) if x in ids else 0)} for x in allhide_all] + list(extra or [])
+        if multi:                                   # only the molecule being explained is on screen
+            for kk, ids_ in body.items():
+                st += [{"id": x, "opacity": (.9 if x.startswith(f"m{kk}v") else (.35 if x.endswith("sol") else (.55 if "l" in x[2:3] else 1))) if kk == cur[0] else 0} for x in ids_]
+        return {"set": st + [{"id": "camera", "yaw": yaw, "pitch": pitch, **({"zoom": zoom} if zoom else {})}]}
+    yaw = -30
+    for k, T in enumerate(targets):
+        cur[0] = k
+        S, pids, names, pretty, ox = T["_S"], T["_pids"], T["_names"], T["_pretty"], T["_ox"]
+        n_at = len(T["atoms"])
+        what = "solid" if is_solid else "molecule"
+        nm = lambda idx: _list_say([names[i] for i in idx], 4)
+        shape = T.get("shape") or ""
+        unit = "corner" if is_solid else "atom"
+        intro = (f"Here is {'a ' if is_solid else ''}{pretty}" + (f", {shape}" if shape else "") + (" — the real 3D structure." if not is_solid else "."))
+        if k == 0:
+            intro += (" A plane of symmetry cuts it into two halves that are exact mirror images. A centre of symmetry is a point "
+                      "where every atom has an identical atom exactly opposite it, at the same distance.") if not is_solid else \
+                     (" A plane of symmetry cuts it into two halves that are exact mirror images; a centre of symmetry is a point "
+                      "where every corner has a matching corner exactly opposite it.")
+        steps.append({"say": intro, "show": "", "sim": mk([], yaw, 18, ox)})
+        np_ = len(pids)
+        # planes
+        if want_p:
+            if S["linear"]:
+                yaw += 40
+                steps.append({"say": f"{pretty} is linear: all its atoms lie on one line. This plane contains the line, so it reflects the "
+                                     f"{what} onto itself.", "show": T["_ext"][0], "sim": mk(T["_ext"][:1], yaw, 20, ox)})
+                yaw += 40
+                steps.append({"say": f"Turn the plane around the line and it still works — so there are INFINITELY many such planes. "
+                                     f"Here are three of them together.", "show": T["_ext"][1], "sim": mk(T["_ext"], yaw, 20, ox)})
+                if pids:
+                    yaw += 40
+                    steps.append({"say": f"It also has one plane at right angles to the line, through the middle, because the two ends are identical.",
+                                  "show": pids[0], "sim": mk(pids, yaw, 22, ox)})
+                pl_ans = "infinitely many planes of symmetry" + (" (all containing the molecular axis, plus one perpendicular to it)" if pids else " (all containing the molecular axis)")
+            elif not pids:
+                yaw += 45
+                if T["_fail"]:
+                    u, bi, bp = S["fail"]
+                    land = None
+                    for j in range(n_at):
+                        if _v_len(_v_sub(bp, S["R"][j])) < .35: land = names[j]
+                    steps.append({"say": f"Try a plane through the centre, like this one. Reflect {names[bi]} through it: it lands "
+                                         + (f"on {land}, a different atom" if land and land.rstrip('0123456789') != names[bi].rstrip('0123456789') else "on an empty spot")
+                                         + " — the two halves are NOT mirror images. Every other plane fails the same way.",
+                                  "show": T["_fail"], "sim": mk([T["_fail"], f"{T['_fail']}g"], yaw, 20, ox)})
+                steps.append({"say": f"So {'the ' if is_solid else ''}{pretty} has NO plane of symmetry." + (" Its mirror image cannot be laid on top of it — it is chiral." if not is_solid else ""),
+                              "show": "", "sim": mk([], yaw + 30, 22, ox)})
+                pl_ans = "no plane of symmetry"
+            else:
+                def say_plane(j, idx, total):
+                    pl = S["planes"][j]
+                    if len(pl["in"]) == n_at: s = f"the plane of the {what} itself — all {n_at} atoms lie in it, so reflecting changes nothing."
+                    else:
+                        s = (f"it passes through {nm(pl['in'])}" if pl["in"] else "it passes through the centre between the atoms")
+                        sw = [f"{names[a]} ↔ {names[b]}" for a, b in pl["swap"][:3]]
+                        if sw: s += f", and swaps {', '.join(sw)}" + (" and the rest in mirror pairs" if len(pl["swap"]) > 3 else "")
+                        s += "."
+                    return (f"Plane {idx} of {total}: " if total > 1 else "This plane: ") + s
+                for j in range(np_):                       # each plane on its own …
+                    yaw += 40
+                    steps.append({"say": say_plane(j, j + 1, np_), "show": pids[j], "sim": mk([pids[j]], yaw, 26 if j % 2 else 14, ox)})
+                if np_ > 1:                                # … then all of them at the same time
+                    yaw += 40
+                    steps.append({"say": f"Now all {np_} planes of symmetry of {'the ' if is_solid else ''}{pretty} together, at the same time.", "show": "",
+                                  "sim": mk(pids, yaw, 24, ox)})
+                pl_ans = f"{np_} plane{'s' if np_ != 1 else ''} of symmetry"
+        else:
+            pl_ans = ""
+        # centre of symmetry
+        yaw += 40
+        if S["centre"]:
+            prs = [x for x in T["_cen"] if x[len(f"m{k}"):].startswith("c")]
+            ex = [x[len(f"m{k}c"):].split("_") for x in prs][:2]
+            ex_s = ", ".join(f"{names[int(a)]} ↔ {names[int(b)]}" for a, b in ex)
+            steps.append({"say": f"Now the centre. Start at any {unit} and go straight through the centre point the same distance: "
+                                 f"you always meet an identical {unit} ({ex_s}). So {'the ' if is_solid else ''}{pretty} HAS a centre of symmetry (i).",
+                          "show": T["_cen"][0], "sim": mk(T["_cen"], yaw, 22, ox)})
+            c_ans = "has a centre of symmetry"
+        else:
+            bi = S["inv_bad"][0] if S["inv_bad"] else None
+            if bi is not None:
+                land = None
+                for j in range(n_at):
+                    if j != bi and _v_len(_v_sub(S["inv_bad"][1], S["R"][j])) < .3 * S["size"] / 1.65 * 1.0 + .05: land = names[j]
+                steps.append({"say": f"Now the centre. Start at {names[bi]} and go straight through the centre the same distance: "
+                                     + (f"you reach {land}, a different {unit}" if land else f"there is no {unit} there — just empty space")
+                                     + f". So {'the ' if is_solid else ''}{pretty} has NO centre of symmetry.",
+                              "show": T["_cen"][0], "sim": mk(T["_cen"], yaw, 22, ox)})
+            c_ans = "no centre of symmetry"
+        every = (pids or T["_ext"]) + (T["_cen"] if S["centre"] else [])
+        if (pids or T["_ext"]) and want_p and want_c:
+            yaw += 40
+            steps.append({"say": f"All the symmetry elements of {'the ' if is_solid else ''}{pretty} at the same time: {pl_ans}"
+                                 + (" and the centre of symmetry." if S["centre"] else ", and no centre of symmetry."),
+                          "show": "", "sim": mk(every, yaw, 24, ox)})
+        op_ans = ""
+        if optical:
+            chs = T.get("_chiral") or []
+            adj = _adjacency(n_at, T.get("bonds") or [])
+            if chs:
+                yaw += 30
+                parts = []
+                for i in chs[:3]:
+                    grp = [_group_name(T["atoms"], _branch(T["atoms"], adj, i, j)) for j in adj[i]]
+                    parts.append(f"{names[i]} carries four different groups ({', '.join(grp)})")
+                steps.append({"say": f"Look for chiral carbons: " + "; ".join(parts) + (f" — {len(chs)} chiral centres in all" if len(chs) > 3 else "")
+                                     + f". So {pretty} has {len(chs)} chiral centre{'s' if len(chs) != 1 else ''}, marked with a star.",
+                              "show": T["_star"][0], "sim": mk(T["_star"], yaw, 20, ox)})
+            yaw += 40
+            if T.get("_achiral"):
+                why = ("its plane of symmetry" if pids else "its centre of symmetry" if S["centre"] else
+                       f"its S{S['sn'][0]} improper axis" if S.get("sn") else "its symmetry")
+                if not pids and not S["centre"] and not S.get("sn") and T.get("mirror_same"):
+                    why = "a plane of symmetry in another shape it easily twists into"
+                meso = (f" Even though it has {len(chs)} chiral centres, they are mirror images of each other and their rotations cancel — "
+                        f"it is a MESO compound." if len(chs) >= 2 else "")
+                steps.append({"say": f"Optical activity: because of {why}, {pretty} is the same as its mirror image — it is ACHIRAL, "
+                                     f"so it does NOT rotate plane-polarised light: it is optically INACTIVE.{meso}",
+                              "show": "", "sim": mk(every + T["_star"], yaw, 24, ox)})
+                op_ans = "optically inactive (achiral" + (", meso" if len(chs) >= 2 else "") + ")"
+            else:
+                if T["_mir"]:
+                    steps.append({"say": f"Now hold it up to a mirror: here is its mirror image. Turn them any way you like — they can never be "
+                                         f"laid exactly on top of each other, like a left and a right hand.", "show": T["_mir"][0],
+                                  "sim": mk(T["_mir"] + T["_star"], 0, 12, ox, extra=T["_mv"], zoom=.62)})
+                    yaw = 0
+                    steps.append({"say": f"Turn both around: still no match. The two are non-superimposable mirror images — enantiomers.",
+                                  "show": "", "sim": mk(T["_mir"] + T["_star"], 0, 70, ox, extra=T["_mv"], zoom=.62)})
+                steps.append({"say": f"Optical activity: {pretty} has NO plane of symmetry and NO centre of symmetry"
+                                     + (" (and no S4 axis)" if n_at >= 4 else "") + ", so it is CHIRAL and optically ACTIVE: one pure "
+                                     f"form rotates plane-polarised light (its mirror-image form turns it the other way by the same angle; a 50:50 "
+                                     f"racemic mixture shows no net rotation).", "show": "",
+                              "sim": mk(T["_star"], yaw + 40, 22, ox, extra=T["_back"], zoom=1 if T["_mir"] else None)})
+                op_ans = "optically active (chiral)"
+        ans_k = f"{pretty}: " + "; ".join(x for x in (pl_ans, c_ans, op_ans) if x)
+        answers.append(ans_k)
+        board.append(r"\text{" + re.sub(r"[{}\\]", "", f"{pretty}: " + ("∞" if S["linear"] else str(len(pids))) + " planes, centre: " + ("yes" if S["centre"] else "no")
+                                         + (f", {'inactive' if T.get('_achiral') else 'optically active'}" if optical else "")) + "}")
+        explain.append(f"**{pretty}**" + (f" ({T.get('shape')})" if T.get("shape") else "") + f": {pl_ans or 'planes not asked'}; {c_ans}.")
+    last = targets[-1]
+    steps.append({"say": "Final answer: " + ". ".join(answers) + ".", "show": "",
+                  "sim": mk((last["_pids"] or last["_ext"]) + (last["_cen"] if last["_S"]["centre"] else []) + (last["_star"] if optical else []), yaw + 30, 22, [0, 0, 0])})
+    s3 = sanitize_scene3d({"scene3d": {"objects": objs, "camera": {"yaw": -30, "pitch": 18, "zoom": 1.0, "spin": 0},
+                                       "read": "symmetry: " + "; ".join(answers)}})
+    if not s3: return None
+    ok = {o["id"] for o in s3["objects"]}
+    for st in steps: st["sim"] = {"set": _s3_set(st["sim"]["set"], ok)}
+    ans = ". ".join(answers) + "."
+    title = ("Symmetry of " + " , ".join(t["_pretty"] for t in targets))[:80]
+    opt_info = [{"name": t["_pretty"], "achiral": bool(t.get("_achiral")), "meso": bool(t.get("_achiral") and len(t.get("_chiral") or []) >= 2)}
+                for t in targets] if optical else []
+    return {"title": title, "kind": "sim", "board": board[:6], "steps": steps, "answer": ans, "opt_info": opt_info,
+            "explain": "**Method:** a plane of symmetry must reflect every atom onto an identical atom; a centre of symmetry must send "
+                       "every atom, through the centre, onto an identical atom the same distance beyond. Zippy tested every possible "
+                       "plane and the centre on the real 3D structure.\n\n" + "\n\n".join(explain) + "\n\n**Answer:** " + ans,
+            "sim": {"model": "scene3d", "params": s3, "vectors": [], "facts": ans}}
+
+# ── solids as corner sets: their symmetry is the symmetry of their corners ──
+def _prism(n, r=1.2, h=1.5):
+    V = [[r * math.cos(2 * math.pi * i / n + math.pi / 2), r * math.sin(2 * math.pi * i / n + math.pi / 2), z] for z in (-h / 2, h / 2) for i in range(n)]
+    F = [list(range(n))[::-1], list(range(n, 2 * n))] + [[i, (i + 1) % n, n + (i + 1) % n, n + i] for i in range(n)]
+    return V, F
+def _pyramid(n, r=1.3, h=1.9, sx=1.0):
+    V = [[sx * r * math.cos(2 * math.pi * i / n + math.pi / n * (n == 4)), r * math.sin(2 * math.pi * i / n + math.pi / n * (n == 4)), -h / 3] for i in range(n)] + [[0, 0, 2 * h / 3]]
+    F = [list(range(n))[::-1]] + [[i, (i + 1) % n, n] for i in range(n)]
+    return V, F
+_SYM_POLY = [
+    ("cube", r"\bcubes?\b", lambda: ([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)], [[0, 1, 3, 2], [4, 6, 7, 5], [0, 4, 5, 1], [2, 3, 7, 6], [0, 2, 6, 4], [1, 5, 7, 3]])),
+    ("square cuboid", r"square prism|\bcuboid\b.{0,40}\bsquare (base|ends?|faces?)", lambda: ([[x * .9, y * .9, z * 1.5] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)], [[0, 1, 3, 2], [4, 6, 7, 5], [0, 4, 5, 1], [2, 3, 7, 6], [0, 2, 6, 4], [1, 5, 7, 3]])),
+    ("cuboid", r"\b(cuboids?|rectangular (box|prism|parallelepiped|block)|brick|match ?box)\b", lambda: ([[x * 1.6, y * 1.0, z * .7] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)], [[0, 1, 3, 2], [4, 6, 7, 5], [0, 4, 5, 1], [2, 3, 7, 6], [0, 2, 6, 4], [1, 5, 7, 3]])),
+    ("regular octahedron", r"\boctahedr\w*", lambda: ([[1.4, 0, 0], [-1.4, 0, 0], [0, 1.4, 0], [0, -1.4, 0], [0, 0, 1.4], [0, 0, -1.4]], [[0, 2, 4], [2, 1, 4], [1, 3, 4], [3, 0, 4], [2, 0, 5], [1, 2, 5], [3, 1, 5], [0, 3, 5]])),
+    ("regular tetrahedron", r"\btetrahedr\w*", lambda: ([[1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1]], [[0, 1, 2], [0, 3, 1], [0, 2, 3], [1, 3, 2]])),
+    ("hexagonal prism", r"\bhexagonal prism", lambda: _prism(6)), ("pentagonal prism", r"\bpentagonal prism", lambda: _prism(5)),
+    ("triangular prism", r"\b(triangular|equilateral) prism|\bprism\b", lambda: _prism(3)),
+    ("hexagonal pyramid", r"\bhexagonal pyramid", lambda: _pyramid(6)), ("pentagonal pyramid", r"\bpentagonal pyramid", lambda: _pyramid(5)),
+    ("triangular pyramid", r"\btriangular pyramid", lambda: _pyramid(3)),
+    ("rectangular pyramid", r"\brectangular (based |base )?pyramid", lambda: _pyramid(4, sx=1.5)),
+    ("square pyramid", r"\b(square|regular) (based |base )?pyramid|\bpyramid\b", lambda: _pyramid(4)),
+]
+
+def solid_target(name: str, verts, faces=None):
+    V = [p for p in (verts or []) if isinstance(p, (list, tuple)) and len(p) >= 3][:40]
+    if len(V) < 3: return None
+    F = [f for f in (faces or []) if isinstance(f, list) and len(f) >= 3 and all(isinstance(x, int) and 0 <= x < len(V) for x in f)]
+    return {"name": name, "atoms": [("V", [float(c) for c in p[:3]]) for p in V], "bonds": [], "lps": [], "mesh": {"faces": F}, "tol": .02}
+
+_SYM_ANY_RE = re.compile(r"\b(planes? of (reflection(al)? )?symmetry|symmetry planes?|mirror planes?|planes? of reflection|reflection(al)? symmetry|"
+                         r"cent(re|er)s? of (symmetry|inversion)|inversion cent(re|er)s?|cent(re|er) of symmetry|point of symmetry|"
+                         r"symmetry elements?|elements? of symmetry|σ ?[hvd]?\b|sigma planes?)\b", re.I)
+_SYM_FILL = re.compile(r"\b(how|many|number|of|find|show|draw|give|tell|me|the|a|an|does|do|is|are|has|have|there|in|for|molecule|molecules|"
+                       r"compound|compounds|its|and|with|explain|planes?|cent(re|er)s?|symmetry|symmetric\w*|elements?|point|group|mirror|"
+                       r"inversion|reflection\w*|axis|axes|any|it|or|not|which|what|following|all|each|whether|present|possess\w*|ion|"
+                       r"animation|animate|visuali[sz]e|3d|structure|also|both|please|can|you|would|could|sigma|σ|check|if|why|this|that)\b", re.I)
+
+def symmetry_targets(q: str, optical: bool = False):
+    """The molecules (or solid) a symmetry question is about — any molecule: formula, name or SMILES."""
+    q = re.sub(r"\bnicol'?s?\s+prisms?\b", " ", q, flags=re.I)        # a Nicol prism is an instrument, not a solid to analyse
+    for name, rx, gen in ([] if optical else _SYM_POLY):
+        if re.search(rx, q, re.I):
+            V, F = gen(); return [solid_target(name, V, F)], True
+    found, seen = [], set()
+    for tok in re.findall(r"(?<![\w])((?:[A-Z][a-z]?\d{0,2}){1,6}(?:\s*\^?\(?\d?[+\-−]\)?)?)(?![\w])", q):
+        t = tok.strip()
+        f, _ = _sym_formula_charge(t)
+        if not f or f in seen or not re.search(r"\d|[A-Z][a-z]?[A-Z]", f): continue
+        if f in ("I", "A", "SN", "PO") or not all(e in ATW for e, _ in re.findall(r"([A-Z][a-z]?)(\d*)", f)): continue
+        g = molecule_geometry(t, optical)
+        if g: seen.add(f); found.append({**g, "name": t.replace("−", "-"), "tol": .02 if g.get("shape") else .25})
+    if found: return found[:4], False
+    rest = _POL_RE.sub(" ", _OPT_RE.sub(" ", _SYM_ANY_RE.sub(" ", q)))
+    rest = re.sub(r"\b(optical(ly)?|active|activity|inactive|isomers?|isomerism|compounds?|shows?|exhibits?|light|rotates?|"
+                  r"chiral|achiral|carbon|atoms?|experiment|polarimeter|explain\w*|how|enantiomers?|forms?|using|through|by)\b", " ", rest, flags=re.I)
+    rest = re.sub(r"[?!.:;]", " ", rest)
+    chunks = [c.strip() for c in re.split(r",(?!\d)|\band\b|\bor\b|\bvs\.?\b|\bversus\b", rest) if c.strip()]   # keep "1,2-" locants
+    for ch in chunks[:4]:
+        name = re.sub(r"\s+", " ", _SYM_FILL.sub(" ", ch)).strip(" -")
+        if len(name) < 3: continue
+        g = molecule_geometry(name, optical)
+        if g: found.append({**g, "name": name, "tol": .02 if g.get("shape") else .25})
+    return found[:4], False
+
+def auto_symmetry_any(q: str) -> dict | None:
+    """Planes / centre of symmetry of ANY molecule or solid, from its real 3D structure."""
+    optical = bool(_OPT_RE.search(q))
+    if not _SYM_ANY_RE.search(q) and not _POS_RE.search(q) and not optical: return None
+    try:
+        tg, solid = symmetry_targets(q, optical)
+        if not tg: return None
+        sc = symmetry_scene(tg, q, is_solid=solid, optical=optical)
+        if sc: print(f"[symmetry] {', '.join(t['name'] for t in tg)}: {sc['answer'][:120]}")
+        return sc
+    except Exception as e:
+        print(f"[symmetry] {e}"); return None
+
+def symmetry_from_spec(spec: dict, q: str = "") -> dict | None:
+    optical = bool(_OPT_RE.search(q or "")) or bool(isinstance(spec, dict) and ((spec.get("symmetry") or {}) if isinstance(spec.get("symmetry"), dict) else spec).get("optical"))
+    """The AI asked for {'model':'symmetry', ...}: a molecule by name/formula/SMILES, its own atoms, or any solid's corners."""
+    if not isinstance(spec, dict): return None
+    sp = spec.get("symmetry") if isinstance(spec.get("symmetry"), dict) else spec
+    tg, solid = [], False
+    mols = sp.get("molecules") or ([sp["molecule"]] if sp.get("molecule") else [])
+    for m in (mols if isinstance(mols, list) else [mols])[:4]:
+        g = molecule_geometry(str(m), optical)
+        if g: tg.append({**g, "name": str(m)[:40], "tol": .02 if g.get("shape") else .25})
+    if not tg and isinstance(sp.get("atoms"), list):
+        at = []
+        for a in sp["atoms"][:40]:
+            if isinstance(a, dict) and a.get("el") and _v3(a.get("c")): at.append((str(a["el"])[:2], _v3(a["c"])))
+            elif isinstance(a, list) and len(a) >= 4: at.append((str(a[0])[:2], [_num(x, -100, 100, 0) for x in a[1:4]]))
+        bd = [(int(b[0]), int(b[1]), int(b[2]) if len(b) > 2 else 1) for b in (sp.get("bonds") or []) if isinstance(b, list) and len(b) >= 2]
+        if len(at) >= 2: tg = [{"name": str(sp.get("name") or "the molecule")[:40], "atoms": at, "bonds": bd, "lps": [], "tol": .12}]
+    sol = sp.get("solid") if isinstance(sp.get("solid"), dict) else None
+    if not tg and sol:
+        t = solid_target(str(sol.get("name") or "the solid")[:40], sol.get("verts"), sol.get("faces"))
+        if t: tg, solid = [t], True
+    if not tg: return None
+    return symmetry_scene(tg, q or "planes and centre of symmetry", is_solid=solid, optical=optical)
+
+
+# ── THE POLARIMETER EXPERIMENT (Nicol prisms): how enantiomers rotate plane-polarised light, drawn and narrated exactly ──
+_POL_RE = re.compile(r"\b(polarimeter|polarimetry|nicol'?s?( prism)?|plane[- ]polari[sz]ed|ppl|optical rotation|specific rotation|observed rotation|"
+                     r"angle of rotation|dextro\w*|laevo\w*|levo\w*|biot'?s? law|rotat\w* (the )?(plane|ppl|light)|"
+                     r"optical activity (experiment|measured|measurement)|measure\w* optical activity)\b", re.I)
+_KNOWN_SPEC = {"sucrose": 66.5, "cane sugar": 66.5, "glucose": 52.7, "d-glucose": 52.7, "dextrose": 52.7, "fructose": -92.0, "d-fructose": -92.0}
+
+def _biot_numbers(q: str) -> dict:
+    """Numbers of a Biot's-law problem: observed rotation α, specific rotation [α], path length l (dm), concentration c (g/mL)."""
+    t = q.replace("−", "-").replace("°", " deg ")
+    num = r"([+-]?\d+(?:\.\d+)?)"
+    out = {}
+    m = re.search(r"specific rotation[^0-9+\-]{0,30}" + num, t, re.I) or re.search(r"\[\s*α\s*\][^0-9+\-]{0,12}" + num, t)
+    if m: out["spec"] = float(m.group(1))
+    m = re.search(r"(?:observed rotation|angle of rotation|rotat\w+ (?:of|by|through)|rotates?(?: the plane)?(?: of [\w -]+)? by)[^0-9+\-]{0,30}" + num, t, re.I)
+    if m: out["alpha"] = float(m.group(1))
+    m = re.search(num + r"\s*(dm|cm|mm|m)\b(?:\s*(?:long|tube|path|cell))?", t, re.I)
+    if m and re.search(r"tube|path|length|cell|long|\bl\s*=", t, re.I):
+        v = float(m.group(1)); u = m.group(2).lower(); out["l"] = v * {"dm": 1, "cm": .1, "mm": .01, "m": 10}[u]
+    m = re.search(num + r"\s*g\s*(?:/|per|in)\s*(\d+(?:\.\d+)?)?\s*(ml|cm3|cc|l|litre|liter|dm3)\b", t, re.I)
+    if m:
+        v = float(m.group(1)); per = float(m.group(2) or 1); u = m.group(3).lower()
+        out["c"] = v / per / (1000 if u in ("l", "litre", "liter", "dm3") else 1)
+    return out
+
+def polarimeter_scene(name: str = "", verdict: str = "chiral", q: str = "") -> dict:
+    """The Nicol-prism polarimeter, narrated. verdict: 'chiral' → (+), then (−), then racemic; 'achiral' / 'meso' → no rotation."""
+    nm = (name or "").strip()
+    key = nm.lower()
+    bn = _biot_numbers(q)
+    spec = bn.get("spec") if "spec" in bn else next((v for k, v in _KNOWN_SPEC.items() if re.search(r"\b" + re.escape(k) + r"\b", key + " " + q.lower())), None)
+    l, c, alpha = bn.get("l"), bn.get("c"), bn.get("alpha")
+    calc = []
+    if alpha is None and spec is not None and l and c: alpha = spec * l * c; calc.append(f"α = [α] × l × c = {spec:g} × {l:g} × {c:g} = {alpha:.3g}°")
+    if spec is None and alpha is not None and l and c: spec = alpha / (l * c); calc.append(f"[α] = α / (l·c) = {alpha:g} / ({l:g} × {c:g}) = {spec:.4g}°")
+    if c is None and alpha is not None and spec and l: c = alpha / (spec * l); calc.append(f"c = α / ([α]·l) = {alpha:g} / ({spec:g} × {l:g}) = {c:.4g} g/mL")
+    if l is None and alpha is not None and spec and c: l = alpha / (spec * c); calc.append(f"l = α / ([α]·c) = {alpha:g} / ({spec:g} × {c:g}) = {l:.4g} dm")
+    numeric = bool(calc) or (alpha is not None)
+    achiral = verdict in ("achiral", "meso")
+    who = nm or "the compound"
+    sub = lambda t: t
+    intro = ("This is a polarimeter — the instrument that measures optical activity. A sodium lamp gives ordinary light of one colour, "
+             "whose waves vibrate in EVERY plane at right angles to the beam. It enters the first Nicol prism, the polariser.")
+    nicol = ("How a Nicol prism works: calcite splits each ray into two — the O-ray and the E-ray. The crystal is cut along a diagonal and "
+             "glued back with Canada balsam. The O-ray meets the balsam layer above its critical angle and is totally reflected out "
+             "of the side and absorbed; only the E-ray passes through. It vibrates in ONE plane: this is plane-polarised light.")
+    steps = [{"say": intro, "show": "lamp", "sim": {"until": "polarised", "vectors": ["unpol", "nicol"]}},
+             {"say": nicol, "show": "nicol", "sim": {"do": "pause", "vectors": ["nicol"]}}]
+    if achiral or numeric:
+        A = 0.0 if achiral else float(alpha if alpha is not None else 20)
+        kind = "inactive" if achiral else ("d" if A > 0 else "l")
+        prm = {"mode": "single", "alpha": A, "l": l or 1, "c": c or 0, "spec": spec or 0, "name": nm[:40], "kind": kind}
+        steps.append({"say": f"The plane-polarised light now passes through the tube holding {who}.", "show": "tube", "sim": {"until": "rotated", "vectors": ["endview"]}})
+        if achiral:
+            steps.append({"say": f"{who[:1].upper() + who[1:]} is achiral{' — a meso compound' if verdict == 'meso' else ''}: it has a plane or centre of symmetry, so it does "
+                                 f"NOT twist the plane. The analyser stays at zero and the light is brightest there: α = 0 — optically inactive.",
+                          "show": "analyser", "sim": {"until": "matched", "vectors": ["endview"]}})
+            ans = f"{who}: plane-polarised light is not rotated (α = 0) — optically inactive."
+        else:
+            dirn = "clockwise, so it is dextrorotatory (+)" if A > 0 else "anticlockwise, so it is laevorotatory (−)"
+            steps.append({"say": f"The chiral molecules twist the plane as the light goes through. The observer turns the analyser until the light "
+                                 f"is brightest: it has to be turned through {abs(A):.3g} degrees {dirn}.", "show": "analyser",
+                          "sim": {"until": "matched", "vectors": ["endview"]}})
+            ans = f"α = {A:+.3g}° ({'dextrorotatory, (+)' if A > 0 else 'laevorotatory, (−)'})"
+        if calc:
+            steps.append({"say": "Biot's law links the reading to the substance: specific rotation equals the observed rotation divided by "
+                                 f"the tube length in decimetres times the concentration in grams per millilitre. Here: {calc[0]}.",
+                          "show": "biot", "sim": {"until": "end", "vectors": ["endview", "biot"]}})
+            ans += "; " + calc[0]
+        board = [r"[\alpha] = \dfrac{\alpha}{l\,c}"] + [r"\text{" + x + "}" for x in calc[:1]] + \
+                [r"\alpha > 0:\ \text{clockwise, dextro } (+)", r"\alpha < 0:\ \text{anticlockwise, laevo } (-)"]
+    else:
+        A = abs(spec) if spec else 20.0
+        prm = {"mode": "enantiomers", "alpha": A, "l": 1, "c": 0, "spec": 0, "name": nm[:40]}
+        ex = "" if spec else " (an example value; each compound has its own)"
+        steps += [
+            {"say": f"The plane-polarised light enters a tube holding one pure enantiomer of {who}, the (+)-form. Watch the plane of "
+                    f"vibration: the chiral molecules twist it a little at a time all along the tube.", "show": "tube",
+             "sim": {"until": "rotated", "vectors": ["endview"]}},
+            {"say": f"The second Nicol prism, the analyser, only lets through light vibrating along its own direction. The observer turns it "
+                    f"until the light is brightest: here {A:g} degrees CLOCKWISE{ex}. Clockwise, seen facing the light, means dextrorotatory: the (+), or d, form.",
+             "show": "analyser", "sim": {"until": "dextro", "vectors": ["endview"]}},
+            {"say": f"Now the tube is filled with its mirror image, the (−)-form, at the same concentration. It twists the plane by EXACTLY "
+                    f"the same angle, but the other way: {A:g} degrees anticlockwise. It is laevorotatory: the (−), or l, form.",
+             "show": "tube", "sim": {"until": "laevo", "vectors": ["endview"]}},
+            {"say": "Finally a racemic mixture: equal amounts of the (+) and (−) forms. Every clockwise twist is cancelled by an equal "
+                    "anticlockwise one, so the plane comes out unturned: α = 0. A racemic mixture is optically inactive.",
+             "show": "endview", "sim": {"until": "racemic", "vectors": ["endview"]}},
+            {"say": "The angle depends on the tube length and the concentration, which Biot's law takes out: specific rotation [α] = α ÷ (l × c), "
+                    "with l in decimetres and c in grams per millilitre. Enantiomers have equal and opposite specific rotations.",
+             "show": "biot", "sim": {"until": "end", "vectors": ["endview", "biot"]}}]
+        ans = (f"The (+)-enantiomer{(' of ' + nm) if nm else ''} turns plane-polarised light clockwise (dextrorotatory), the (−)-enantiomer turns "
+               "it anticlockwise by exactly the same angle (laevorotatory), and a 50:50 racemic mixture does not rotate it (α = 0).")
+        board = [r"[\alpha] = \dfrac{\alpha}{l\,c}", r"(+):\ \text{clockwise (dextro)}", r"(-):\ \text{anticlockwise, same angle (laevo)}",
+                 r"\text{racemic } (\pm):\ \alpha = 0"]
+    steps.append({"say": "Final answer: " + ans, "show": "", "sim": {"vectors": ["endview", "biot"]}})
+    explain = ("**Polarimeter:** sodium lamp → polariser (Nicol prism: the O-ray is totally reflected at the Canada balsam layer, only the "
+               "E-ray passes, so the light becomes plane-polarised) → sample tube → analyser (Nicol prism), turned until the light is "
+               "brightest; the angle turned is the observed rotation α.\n\n**Sign:** clockwise as seen by the observer → dextrorotatory (+); "
+               "anticlockwise → laevorotatory (−). Enantiomers rotate by equal and opposite angles; a racemic mixture gives α = 0.\n\n"
+               "**Biot's law:** [α] = α / (l·c), l in dm, c in g/mL." + ("\n\n**Working:** " + "; ".join(calc) if calc else "") + "\n\n**Answer:** " + ans)
+    return {"title": ("Polarimeter: " + nm if nm else "Polarimeter — how enantiomers rotate plane-polarised light")[:80], "kind": "sim",
+            "board": board[:6], "steps": steps, "answer": ans, "explain": explain,
+            "sim": {"model": "polarimeter", "params": prm, "vectors": ["endview"], "facts": ans}}
+
+def auto_polarimeter(q: str) -> dict | None:
+    """A question about the experiment itself (polarimeter, Nicol prism, plane-polarised light, Biot's law) — no molecule needed."""
+    if not _POL_RE.search(q): return None
+    nm = next((k for k in _KNOWN_SPEC if re.search(r"\b" + re.escape(k) + r"\b", q, re.I)), "")
+    return polarimeter_scene(nm, "chiral", q)
+
 def auto_symmetry(q: str) -> dict | None:
-    if not (_SYM_RE.search(q) or (_POS_RE.search(q) and (any(re.search(rx, q, re.I) for _, rx in _SYM_SOLIDS + _SYM_MOLS)))): return None
+    if _OPT_RE.search(q) or _POL_RE.search(q):            # optical activity: decided from the planes and centre of the real 3D molecule,
+        sc = auto_symmetry_any(q) if _OPT_RE.search(q) else None          # then shown in the polarimeter (Nicol prism) experiment
+        info = (sc or {}).pop("opt_info", None) if sc else None
+        if sc and info and len(info) == 1:
+            v = "meso" if info[0]["meso"] else "achiral" if info[0]["achiral"] else "chiral"
+            sc["then"] = polarimeter_scene(info[0]["name"], v, q)
+            return sc
+        if sc: return sc
+        return auto_polarimeter(q)
+    if not (_SYM_ANY_RE.search(q) or (_POS_RE.search(q) and (any(re.search(rx, q, re.I) for _, rx in _SYM_SOLIDS + _SYM_MOLS)))): return None
+    kind = next((k for k, rx in _SYM_SOLIDS if re.search(rx, q, re.I)), None)
+    centre_asked = bool(re.search(r"cent(re|er)|inversion|point of symmetry|elements? of symmetry|symmetry elements?", q, re.I))
+    poly = next((nm for nm, rx, _ in _SYM_POLY if re.search(rx, q, re.I)), None)
+    if not (kind in ("cylinder", "cone", "sphere") and not centre_asked):
+        if not kind or centre_asked or poly not in ("cube", "cuboid", "square cuboid", "square pyramid", "triangular prism", "regular tetrahedron"):
+            sc = auto_symmetry_any(q)                       # any molecule / solid: planes AND centre found on the real 3D shape
+            if sc: return sc
     ms = _mol_symmetry(q)
     if ms: return ms
-    kind = next((k for k, rx in _SYM_SOLIDS if re.search(rx, q, re.I)), None)
     if not kind: return None
     s2 = math.sqrt(2) / 2
     # square planes (their sides' directions are chosen by the page), big enough to cover the solid in every direction
@@ -5929,6 +6862,20 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "", fo
               '"NH4+", "SO4^2-"; several = side by side, the lone pairs visibly squeeze the bond angle 109.5° → 107° → 104.5°), '
               '{"model":"molecule","molecule":{"mode":"benzene","vectors":["kekule"]}}, or '
               '{"model":"molecule","molecule":{"mode":"orbital","orbital":"s|px|py|pz|dxy|dyz|dxz|dx2-y2|dz2|sp|sp2|sp3|sp3d|sp3d2"}}. '
+              "SYMMETRY (planes of symmetry, centre of symmetry / inversion, symmetry elements) of ANY molecule or ANY solid: never place "
+              "planes yourself — ask the engine, which builds the real 3D structure, TESTS every possible plane and the centre, draws "
+              "each plane that works, and says clearly when there is none (showing a plane that fails and why): "
+              '{"model":"symmetry","symmetry":{"molecules":["SF6","cis-1,2-dichloroethene","C6H6"]}} (names, formulas or SMILES, up '
+              'to 4, side by side), or your own coordinates {"model":"symmetry","symmetry":{"name":"…","atoms":[["Pt",0,0,0],["Cl",2.3,0,0],…],'
+              '"bonds":[[0,1]]}} (Å), or any solid by its corners {"model":"symmetry","symmetry":{"solid":{"name":"…","verts":[[x,y,z],…],'
+              '"faces":[[0,1,2],…]}}}. The engine writes the steps itself. OPTICAL ACTIVITY / chirality / meso: the same tool with '
+              '"optical":true — it marks the chiral centres, tests planes and centre, shows the mirror image, and gives the verdict. '
+              "POLARIMETER / NICOL PRISM / plane-polarised light / optical rotation / specific rotation (Biot's law): "
+              '{"model":"polarimeter","params":{"mode":"enantiomers|single","alpha":20,"l":1,"c":0.5,"name":"…","kind":"d|l|rac|inactive"},'
+              '"vectors":["nicol","endview","biot"]} — lamp → polariser Nicol (layer nicol: how the O-ray is totally reflected at the '
+              'Canada balsam and only the E-ray passes) → sample tube where the plane of vibration twists → analyser turned until brightest. '
+              "Mode enantiomers runs the (+)-form, then the (−)-form, then the racemic mixture. Events: polarised, rotated, matched "
+              "(single), dextro, laevo, racemic (enantiomers), end. "
               "Layers ('vectors', also per step): lp (lone pairs), angle, dipole (net μ), bonddip, hybrid; benzene: kekule "
               "(the two resonance structures), ring (the inner circle), porb (p orbitals), pi (π clouds above and below), "
               "current (electrons circulating — only in an applied magnetic field, the ring current), length; orbital: nodes. "
@@ -6312,6 +7259,10 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "", fo
     board = [_board_line(x) for x in board[:10]]
     sim = None
     sd = d.get("sim") if kind == "sim" else None
+    if isinstance(sd, dict) and sd.get("model") == "symmetry":     # planes / centre of symmetry: found exactly by the engine, never guessed
+        ss = symmetry_from_spec(sd, query)
+        if ss: return ss
+        sd = None
     if isinstance(sd, dict) and sd.get("model") in ("molecule", "chem", "chemistry"):
         md = sanitize_molecule(sd.get("molecule") or sd)
         if md: sim = {"model": "molecule", "molecule": md, "vectors": md["vectors"]}
@@ -6345,6 +7296,12 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "", fo
             ob = re.sub(r"[^0-9a-z]", "", str(pp.get("orbital") or sd.get("orbital") or "1s").lower())[:3]
             prm["orbital"] = ob if ob in ("1s", "2s", "2p", "3s", "3p", "3d") else "1s"
         if sd["model"] in ("atom", "mo", "wave"): _sim_strings(sd["model"], prm, sd, query)
+        if sd["model"] == "polarimeter":
+            pp = sd.get("params") or {}
+            prm["mode"] = "enantiomers" if str(pp.get("mode") or sd.get("mode") or "").lower().startswith("enan") else "single"
+            k_ = str(pp.get("kind") or "").lower()
+            if k_ in ("d", "l", "rac", "inactive"): prm["kind"] = k_
+            if pp.get("name"): prm["name"] = re.sub(r"[<>]", "", str(pp["name"]))[:40]
         if sd["model"] == "thermo":
             pr = str((sd.get("params") or {}).get("process") or sd.get("process") or "isothermal").lower()
             prm["process"] = next((k for k in ("isothermal", "adiabatic", "isobaric", "isochoric", "carnot") if k[:5] in pr), "carnot" if "cycle" in pr else "isothermal")
