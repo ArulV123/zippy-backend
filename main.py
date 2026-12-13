@@ -2663,9 +2663,10 @@ SIM_SPEC = {   # model: (parameters with safe ranges, ids you can point at, even
                    ["combine", "through", "bounce", "crash", "absorb", "emit", "filled"], ["predict", "spectrum", "ladder", "waves", "boxes", "order"]),
     "mo":         ({}, ["sigma1s", "sigma1s_star", "sigma2s", "sigma2s_star", "pi2p", "sigma2p", "pi2p_star", "sigma2p_star", "bo", "mag", "vbt",
                         "aoA", "aoB", "e"], ["filled"], ["shapes", "vbt", "ao"]),
-    "polarimeter": ({"alpha": (-180, 180, 20), "l": (0.05, 20, 1), "c": (0, 5, 0), "spec": (-2000, 2000, 0)},
-                   ["lamp", "polariser", "tube", "analyser", "eye", "endview", "nicol", "biot", "dial", "wave", "unpol", "status"],
-                   ["polarised", "rotated", "matched", "dextro", "laevo", "racemic", "end"], ["nicol", "endview", "biot", "unpol"]),
+    "polarimeter": ({"alpha": (-180, 180, 20), "l": (0.05, 20, 1), "c": (0, 5, 0), "spec": (-2000, 2000, 0), "demo": (0, 1, 0)},
+                   ["lamp", "unpol", "polariser", "nicol", "wave", "tube", "length", "endview", "analyser", "dial", "eye", "biot", "status"],
+                   ["polarised", "split", "eray", "enter", "rotated", "matched", "dextro", "laevo", "racemic", "longer", "stronger", "formula", "end"],
+                   ["nicol", "endview", "biot", "unpol", "dir"]),
     "wave":       ({"n": (1, 8, 3), "L": (0.05, 20, 1), "v": (1, 2000, 100), "lam": (100, 1200, 550), "d": (0.005, 5, 0.2), "D": (0.1, 10, 1),
                     "phi": (0.5, 8, 2.3), "I": (0.2, 3, 1)},
                    ["string", "node", "antinode", "lambda", "components", "h1", "h2", "h3", "h4", "formula", "source", "slits", "waves", "screen",
@@ -5825,62 +5826,79 @@ def polarimeter_scene(name: str = "", verdict: str = "chiral", q: str = "") -> d
     numeric = bool(calc) or (alpha is not None)
     achiral = verdict in ("achiral", "meso")
     who = nm or "the compound"
-    sub = lambda t: t
-    intro = ("This is a polarimeter — the instrument that measures optical activity. A sodium lamp gives ordinary light of one colour, "
-             "whose waves vibrate in EVERY plane at right angles to the beam. It enters the first Nicol prism, the polariser.")
-    nicol = ("How a Nicol prism works: calcite splits each ray into two — the O-ray and the E-ray. The crystal is cut along a diagonal and "
-             "glued back with Canada balsam. The O-ray meets the balsam layer above its critical angle and is totally reflected out "
-             "of the side and absorbed; only the E-ray passes through. It vibrates in ONE plane: this is plane-polarised light.")
-    steps = [{"say": intro, "show": "lamp", "sim": {"until": "polarised", "vectors": ["unpol", "nicol"]}},
-             {"say": nicol, "show": "nicol", "sim": {"do": "pause", "vectors": ["nicol"]}}]
+    St = lambda say, show, sim: {"say": say, "show": show, "sim": sim}
+    steps = [
+        St("This is a polarimeter, the instrument that measures optical activity. On the left is a sodium lamp: it gives light of one "
+           "colour.", "lamp", {"do": "pause"}),
+        St("Ordinary light vibrates in EVERY direction across the beam — shown by these little stars. The small arrowheads show the "
+           "direction the light travels: from the lamp, towards the observer.", "unpol", {"until": "polarised", "vectors": ["unpol", "dir"]}),
+        St("The light enters the polariser, a Nicol prism made of calcite. Watch the ray inside: calcite is doubly refracting, so the "
+           "ray splits into two — the ordinary O-ray and the extraordinary E-ray.", "nicol", {"until": "split", "vectors": ["nicol", "dir"]}),
+        St("The crystal is cut along a diagonal and glued back with Canada balsam. The O-ray meets the balsam layer beyond its critical "
+           "angle, so it is totally reflected out of the side and absorbed. Only the E-ray comes out — vibrating in just ONE plane.",
+           "nicol", {"until": "eray", "vectors": ["nicol", "dir"]}),
+        St("This is plane-polarised light: the blue ribbon shows its single plane of vibration as it travels to the tube.", "wave",
+           {"until": "enter", "vectors": ["dir"]})]
     if achiral or numeric:
         A = 0.0 if achiral else float(alpha if alpha is not None else 20)
         kind = "inactive" if achiral else ("d" if A > 0 else "l")
-        prm = {"mode": "single", "alpha": A, "l": l or 1, "c": c or 0, "spec": spec or 0, "name": nm[:40], "kind": kind}
-        steps.append({"say": f"The plane-polarised light now passes through the tube holding {who}.", "show": "tube", "sim": {"until": "rotated", "vectors": ["endview"]}})
+        prm = {"mode": "single", "alpha": A, "l": l or 1, "c": c or 0, "spec": spec or 0, "name": nm[:40], "kind": kind, "demo": 0}
         if achiral:
-            steps.append({"say": f"{who[:1].upper() + who[1:]} is achiral{' — a meso compound' if verdict == 'meso' else ''}: it has a plane or centre of symmetry, so it does "
-                                 f"NOT twist the plane. The analyser stays at zero and the light is brightest there: α = 0 — optically inactive.",
-                          "show": "analyser", "sim": {"until": "matched", "vectors": ["endview"]}})
+            steps += [St(f"The tube holds {who}. It is achiral{' — a meso compound' if verdict == 'meso' else ''}, so the plane passes "
+                         "through without turning.", "tube", {"until": "rotated", "vectors": ["dir"]}),
+                      St("The analyser lets the most light through when it is lined up with the plane. Here it stays at zero: α = 0 — "
+                         "optically inactive.", "analyser", {"until": "matched", "vectors": ["endview"]}),
+                      St("Seen by the observer, the plane is exactly where it started: not rotated.", "endview", {"do": "pause", "vectors": ["endview"]})]
             ans = f"{who}: plane-polarised light is not rotated (α = 0) — optically inactive."
         else:
-            dirn = "clockwise, so it is dextrorotatory (+)" if A > 0 else "anticlockwise, so it is laevorotatory (−)"
-            steps.append({"say": f"The chiral molecules twist the plane as the light goes through. The observer turns the analyser until the light "
-                                 f"is brightest: it has to be turned through {abs(A):.3g} degrees {dirn}.", "show": "analyser",
-                          "sim": {"until": "matched", "vectors": ["endview"]}})
+            dirn = "clockwise" if A > 0 else "anticlockwise"
+            steps += [St(f"Inside the tube of {who}, the chiral molecules twist the plane a little at a time, all along the tube.", "tube",
+                         {"until": "rotated", "vectors": ["dir"]}),
+                      St("Seen by the observer, facing the light: the dashed line is where the plane started, the solid line where it ends.",
+                         "endview", {"do": "pause", "vectors": ["endview"]}),
+                      St("The analyser, a second Nicol prism, passes the most light only when it lines up with the plane. The observer turns it "
+                         "until the light is brightest.", "analyser", {"until": "matched", "vectors": ["endview"]}),
+                      St(f"The dial reads {abs(A):.3g} degrees {dirn}: α = {A:+.3g}°, so it is {'dextrorotatory, (+)' if A > 0 else 'laevorotatory, (−)'}.",
+                         "dial", {"do": "pause", "vectors": ["endview"]})]
             ans = f"α = {A:+.3g}° ({'dextrorotatory, (+)' if A > 0 else 'laevorotatory, (−)'})"
         if calc:
-            steps.append({"say": "Biot's law links the reading to the substance: specific rotation equals the observed rotation divided by "
-                                 f"the tube length in decimetres times the concentration in grams per millilitre. Here: {calc[0]}.",
-                          "show": "biot", "sim": {"until": "end", "vectors": ["endview", "biot"]}})
+            steps.append(St("Biot's law turns the reading into a property of the substance: specific rotation equals α divided by the tube "
+                            f"length in decimetres times the concentration in grams per millilitre. Here: {calc[0]}.", "biot",
+                            {"do": "pause", "vectors": ["endview", "biot"]}))
             ans += "; " + calc[0]
         board = [r"[\alpha] = \dfrac{\alpha}{l\,c}"] + [r"\text{" + x + "}" for x in calc[:1]] + \
                 [r"\alpha > 0:\ \text{clockwise, dextro } (+)", r"\alpha < 0:\ \text{anticlockwise, laevo } (-)"]
     else:
         A = abs(spec) if spec else 20.0
-        prm = {"mode": "enantiomers", "alpha": A, "l": 1, "c": 0, "spec": 0, "name": nm[:40]}
-        ex = "" if spec else " (an example value; each compound has its own)"
+        prm = {"mode": "enantiomers", "alpha": A, "l": 1, "c": 0, "spec": 0, "name": nm[:40], "demo": 1}
+        ex = "" if spec else " — an example value; each compound has its own"
         steps += [
-            {"say": f"The plane-polarised light enters a tube holding one pure enantiomer of {who}, the (+)-form. Watch the plane of "
-                    f"vibration: the chiral molecules twist it a little at a time all along the tube.", "show": "tube",
-             "sim": {"until": "rotated", "vectors": ["endview"]}},
-            {"say": f"The second Nicol prism, the analyser, only lets through light vibrating along its own direction. The observer turns it "
-                    f"until the light is brightest: here {A:g} degrees CLOCKWISE{ex}. Clockwise, seen facing the light, means dextrorotatory: the (+), or d, form.",
-             "show": "analyser", "sim": {"until": "dextro", "vectors": ["endview"]}},
-            {"say": f"Now the tube is filled with its mirror image, the (−)-form, at the same concentration. It twists the plane by EXACTLY "
-                    f"the same angle, but the other way: {A:g} degrees anticlockwise. It is laevorotatory: the (−), or l, form.",
-             "show": "tube", "sim": {"until": "laevo", "vectors": ["endview"]}},
-            {"say": "Finally a racemic mixture: equal amounts of the (+) and (−) forms. Every clockwise twist is cancelled by an equal "
-                    "anticlockwise one, so the plane comes out unturned: α = 0. A racemic mixture is optically inactive.",
-             "show": "endview", "sim": {"until": "racemic", "vectors": ["endview"]}},
-            {"say": "The angle depends on the tube length and the concentration, which Biot's law takes out: specific rotation [α] = α ÷ (l × c), "
-                    "with l in decimetres and c in grams per millilitre. Enantiomers have equal and opposite specific rotations.",
-             "show": "biot", "sim": {"until": "end", "vectors": ["endview", "biot"]}}]
-        ans = (f"The (+)-enantiomer{(' of ' + nm) if nm else ''} turns plane-polarised light clockwise (dextrorotatory), the (−)-enantiomer turns "
-               "it anticlockwise by exactly the same angle (laevorotatory), and a 50:50 racemic mixture does not rotate it (α = 0).")
+            St(f"The tube holds one pure enantiomer of {who}: the (+)-form. Watch the ribbon — the chiral molecules twist the plane "
+               "a little at a time, all along the tube.", "tube", {"until": "rotated", "vectors": ["dir"]}),
+            St("Seen by the observer, facing the light: the dashed line is where the plane started; the solid line is where it ends.",
+               "endview", {"do": "pause", "vectors": ["endview"]}),
+            St("The analyser, a second Nicol prism, lets the most light through only when it lines up with the plane. The observer turns "
+               "it until the light is brightest.", "analyser", {"until": "dextro", "vectors": ["endview"]}),
+            St(f"The dial reads {A:g} degrees CLOCKWISE{ex}. Clockwise, seen facing the light, means dextrorotatory: the (+), or d, form.",
+               "dial", {"do": "pause", "vectors": ["endview"]}),
+            St(f"Now the tube is filled with its mirror image, the (−)-form, at the same concentration. It twists the plane by exactly the "
+               f"same angle the other way: {A:g} degrees anticlockwise — laevorotatory, the (−) or l form.", "endview",
+               {"until": "laevo", "vectors": ["endview"]}),
+            St("A racemic mixture — equal amounts of the (+) and (−) forms: every clockwise twist is cancelled by an anticlockwise one, so "
+               "the plane comes out unturned. α = 0: optically inactive.", "endview", {"until": "racemic", "vectors": ["endview"]}),
+            St("What does the angle depend on? Back to the (+)-form, but in a tube TWICE as long: the light meets twice as many molecules, "
+               f"so the angle doubles, to {2 * A:g} degrees.", "length", {"until": "longer", "vectors": ["endview"]}),
+            St("Now the normal tube, but TWICE the concentration — twice as many molecules in the same length: again the angle doubles.",
+               "tube", {"until": "stronger", "vectors": ["endview"]}),
+            St("So α grows with the length l and the concentration c. Dividing them out gives Biot's law: specific rotation [α] = α ÷ (l × c), "
+               "with l in decimetres and c in grams per millilitre. It is a fixed property of each compound, and the two enantiomers have "
+               "equal and opposite values.", "biot", {"until": "formula", "vectors": ["endview", "biot"]})]
+        ans = (f"The (+)-enantiomer{(' of ' + nm) if nm else ''} turns plane-polarised light clockwise (dextrorotatory), the (−)-enantiomer "
+               "turns it anticlockwise by exactly the same angle (laevorotatory), and a 50:50 racemic mixture does not rotate it (α = 0). "
+               "The angle grows with tube length and concentration: [α] = α / (l·c).")
         board = [r"[\alpha] = \dfrac{\alpha}{l\,c}", r"(+):\ \text{clockwise (dextro)}", r"(-):\ \text{anticlockwise, same angle (laevo)}",
                  r"\text{racemic } (\pm):\ \alpha = 0"]
-    steps.append({"say": "Final answer: " + ans, "show": "", "sim": {"vectors": ["endview", "biot"]}})
+    steps.append({"say": "Final answer: " + ans, "show": "", "sim": {"until": "end", "vectors": ["endview"] + (["biot"] if (calc or not (achiral or numeric)) else [])}})
     explain = ("**Polarimeter:** sodium lamp → polariser (Nicol prism: the O-ray is totally reflected at the Canada balsam layer, only the "
                "E-ray passes, so the light becomes plane-polarised) → sample tube → analyser (Nicol prism), turned until the light is "
                "brightest; the angle turned is the observed rotation α.\n\n**Sign:** clockwise as seen by the observer → dextrorotatory (+); "
@@ -6874,8 +6892,13 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "", fo
               '{"model":"polarimeter","params":{"mode":"enantiomers|single","alpha":20,"l":1,"c":0.5,"name":"…","kind":"d|l|rac|inactive"},'
               '"vectors":["nicol","endview","biot"]} — lamp → polariser Nicol (layer nicol: how the O-ray is totally reflected at the '
               'Canada balsam and only the E-ray passes) → sample tube where the plane of vibration twists → analyser turned until brightest. '
-              "Mode enantiomers runs the (+)-form, then the (−)-form, then the racemic mixture. Events: polarised, rotated, matched "
-              "(single), dextro, laevo, racemic (enantiomers), end. "
+              "Mode enantiomers runs the (+)-form, then the (−)-form, then the racemic mixture; demo:1 then adds a tube twice as long "
+              "and twice the concentration (the angle doubles each time) and the Biot's-law card. It STOPS at every stage until a step "
+              "asks for a later one: steps use {\"until\":stage} in this order — polarised, split (the ray splits inside the Nicol), eray "
+              "(only the E-ray leaves), enter (light reaches the tube), rotated, then matched (single) or dextro, laevo, racemic, then "
+              "longer, stronger, formula, end — or {\"do\":\"pause\"} to talk about what is on screen. Zoom on one part per step with "
+              "show: lamp, unpol, polariser, nicol, wave, tube, length, endview, analyser, dial, eye, biot, status. Layers: nicol, endview, "
+              "biot, unpol, dir (direction arrowheads along the beam). "
               "Layers ('vectors', also per step): lp (lone pairs), angle, dipole (net μ), bonddip, hybrid; benzene: kekule "
               "(the two resonance structures), ring (the inner circle), porb (p orbitals), pi (π clouds above and below), "
               "current (electrons circulating — only in an applied magnetic field, the ring current), length; orbital: nodes. "
