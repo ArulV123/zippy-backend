@@ -2530,7 +2530,53 @@ def wants_animation(q: str) -> bool:
     """The user asked in words for an animation / simulation / visualisation of something (not code, not a picture)."""
     return bool(ANIM_ASK_RE.search(q)) and not ANIM_NOT_RE.search(q)
 
+_CHEM_WORD_FIX = [
+    (r"\bcarb(?:o|on)?[\s-]+cations?\b|\bcarbo?cat(?:t)?ions?\b|\bcarbonium ions?\b", "carbocation"),
+    (r"\bcarb(?:o|on)?[\s-]+anions?\b|\bcarbo?anions?\b|\bcarbanian\b", "carbanion"),
+    (r"\bnucleo[\s-]+phil(e|es|ic|icity)\b", r"nucleophil\1"), (r"\belectro[\s-]+phil(e|es|ic|icity)\b", r"electrophil\1"),
+    (r"\bfree[\s-]+radicals?\b", "free radical"), (r"\bcarbene\s+s\b", "carbenes"),
+]
+def fix_chem_words(q: str) -> str:
+    """'carbo cation', 'carbonium ion', 'carb anion', 'nucleo phile' → the word every check below looks for."""
+    for rx, to in _CHEM_WORD_FIX: q = re.sub(rx, to, q, flags=re.I)
+    return q
+
+# "how does a carbocation form", "mechanism of SN1", "why does the C–Br bond break": a PROCESS — the molecules must move
+_MECH_THING = (r"carbocation\w*|carbanion\w*|free radical\w*|radicals?|carbenes?|nitrenes?|enolates?|enols?|benzyne|arenium|"
+               r"intermediates?|electrophil\w*|nucleophil\w*|leaving group|heterolys\w*|homolys\w*|bond (fission|cleavage|breaking)|"
+               r"sn ?1|sn ?2|\be1\b|\be2\b|e1cb|mechanism\w*|curved arrows?|arrow pushing|electron (pushing|flow|movement)|"
+               r"protonation|deprotonation|tautomeri\w*|rearrangement|hydride shift|methyl shift|addition|substitution|elimination|"
+               r"esterification|saponification|hydrolysis|halogenation|nitration|sulphonation|sulfonation|friedel|aldol|cannizzaro|"
+               r"grignard|dehydration|hydration|markovnikov|ozonolysis|diels|wurtz|reimer|kolbe|hofmann")
+_MECH_PROC = (r"how|why|form\w*|generat\w*|produc\w*|creat\w*|made|make|occur\w*|take place|takes place|happen\w*|break\w*|"
+              r"broken|cleav\w*|remov\w*|leav\w*|attack\w*|react\w*|convert\w*|mechanism|steps?|step[- ]by[- ]step|process|"
+              r"show|animat\w*|explain")
+def needs_mechanism(q: str) -> bool:
+    """The question is about HOW a reaction / intermediate happens: a still structure cannot answer it."""
+    q = fix_chem_words(q)
+    if not re.search(r"\b(" + _MECH_THING + r")\b", q, re.I): return False
+    if re.search(r"^\s*(define|definition of|full form)\b", q, re.I): return False
+    return bool(re.search(r"\b(" + _MECH_PROC + r")\b", q, re.I))
+
+def is_mechanism_scene(sc: dict | None) -> bool:
+    """A real reaction animation: molecule mode 'mechanism' with at least two stages and curved arrows that move electrons."""
+    sd = (sc or {}).get("sim") if isinstance((sc or {}).get("sim"), dict) else None
+    md = (sd or {}).get("molecule") if isinstance((sd or {}).get("molecule"), dict) else None
+    if not md or md.get("mode") != "mechanism": return False
+    st = md.get("stages") or []
+    return len(st) >= 2 and any(x.get("arrows") for x in st if isinstance(x, dict))
+
+MECH_NOTE = ("\n\n(This asks HOW a reaction / reactive intermediate FORMS. A still picture of the final structure is NOT an answer. "
+             "Use kind 'sim' with {\"model\":\"molecule\",\"molecule\":{\"mode\":\"mechanism\",\"stages\":[...]}}: stage 1 = the "
+             "starting molecule(s) with curved arrows showing exactly which electron pair moves where; the page then ANIMATES it — "
+             "the electrons travel along the arrows, the old bond breaks, the new bond grows, the atoms move to their new places, "
+             "the leaving group / proton drifts away and the charges and new lone pairs appear. Add a stage for every real step "
+             "(e.g. protonation, then loss of water, then any rearrangement). Steps narrate it in order with "
+             "{\"until\":\"arrows\"} for the electrons moving and {\"until\":\"stage\"} for the new species forming.)")
+
 def scene_wanted(q: str) -> bool:
+    q = fix_chem_words(q)
+    if needs_mechanism(q): return True                                 # how a reaction / intermediate forms: animate the electrons
     if wants_animation(q): return True                                 # asked for an animation: always make one (a custom one if no model fits)
     if _LOOP_RE.search(q) and re.search(r"\b(ball|block|car|bead|object|body|particle|cart|trolley|toy|coaster|track)\b", q, re.I):
         return True                                                    # a ball on a vertical loop: it really rides the track
@@ -5615,7 +5661,9 @@ def make_scene(query: str, language: str, ctx: str = "", solution: str = "", exp
         return ex
     t0 = time.time()
     need3d = bool(WANTS_3D_RE.search(query)) or bool(re.search(r"\b(" + _S3_SEC + r")\b", query, re.I))
+    need_mech = needs_mechanism(query) and not need3d
     def good(x):                                    # a real animation — and a 3D one when 3D was asked for
+        if need_mech: return is_mechanism_scene(x)   # how something forms: only a moving mechanism will do
         return _is_animated(x) and (not WANTS_3D_RE.search(query) or ((x.get("sim") or {}).get("model") in _3D_MODELS))
     note3d = ("\n\n(This needs a 3D ANIMATION: use kind 'sim' with model 'scene3d' (or 'space' for spinning / rolling rigid "
               "bodies, 'molecule' for molecules) — never a flat 2D drawing. PLAN IT FIRST: list every object with its exact "
@@ -5625,7 +5673,7 @@ def make_scene(query: str, language: str, ctx: str = "", solution: str = "", exp
     force_note = ("\n\n(The user EXPLICITLY asked for an ANIMATION. A board of equations alone is NOT enough: use kind 'sim' with a "
                   "model that fits, or the CUSTOM ANIMATION / 3D ANIMATION tools, so the picture really moves step by step as the voice "
                   "explains it. Every object, label, direction and step must be scientifically correct.)")
-    base_q = query + (force_note if explicit else "") + note3d
+    base_q = query + (force_note if explicit else "") + note3d + (MECH_NOTE if need_mech else "")
     simple = ("\n\n(Keep it simple and complete: valid JSON in the schema, 4-6 steps, board of 2-5 lines, "
               "and a sim, graph or geometry that shows this exact problem.)")
     best, best_errs, best_redo = (seed, list(seed_errs or []), False) if seed else (None, None, False)
@@ -5635,7 +5683,7 @@ def make_scene(query: str, language: str, ctx: str = "", solution: str = "", exp
     stale, builds, redos, last_body = 0, 0, 0, ""
     fresh = best is None                                  # build from scratch (first time, or after a 'redo' verdict)
     plan = ""
-    if fresh and (explicit or need3d or _MOTION_RE.search(query)) and budget > 40:
+    if fresh and (explicit or need3d or _MOTION_RE.search(query)) and budget > 40 and not need_mech:
         say("Thinking through the animation: what to draw, how it moves, in what order…")
         plan = _plan_scene(query, language, need3d)
     plan_note = ("\n\nYOUR ANIMATION PLAN (worked out first — follow it: same objects, positions, path equations, motion "
@@ -5643,7 +5691,7 @@ def make_scene(query: str, language: str, ctx: str = "", solution: str = "", exp
     def left(): return budget - (time.time() - t0)
     def better(sc_, e_, r_):
         if best is None: return True
-        if explicit and good(sc_) != good(best): return good(sc_)
+        if (explicit or need_mech) and good(sc_) != good(best): return good(sc_)
         if best_redo != r_: return best_redo              # a sound design beats one that is wrong at its core
         return len(e_) <= len(best_errs)                   # a tie goes to the newer, repaired version
     for rnd in range(max_rounds + 1):
@@ -5674,7 +5722,7 @@ def make_scene(query: str, language: str, ctx: str = "", solution: str = "", exp
                        "one is wrong and what the correct science is, then fix every one: " + " | ".join(best_errs) +
                        ("\nMistakes found in earlier versions that must NOT come back: " + " | ".join(h for h in history if h not in best_errs)[:1500]
                         if len(history) > len(best_errs) else ""))
-            sc = _make_scene(base_q + fix, language, ctx, solution, force=edit_pending or (explicit and not good(best)), prev=best, think="medium")
+            sc = _make_scene(base_q + fix, language, ctx, solution, force=edit_pending or ((explicit or need_mech) and not good(best)), prev=best, think="medium")
             if sc is None:
                 stale += 1
                 if stale >= 2: break
@@ -5693,7 +5741,10 @@ def make_scene(query: str, language: str, ctx: str = "", solution: str = "", exp
         errs, redo = _review_full(query, sc, language)
         if errs and not redo and best is not None and best_errs and len(errs) >= len(best_errs):
             errs = _confirm_errors(query, sc, errs)          # complaints survived a fix: a second opinion drops false alarms
-        if explicit and not good(sc):
+        if need_mech and not is_mechanism_scene(sc):
+            errs = errs + ["the student asked HOW it forms, but this only shows a still structure — use the molecule 'mechanism' "
+                           "mode with at least 2 stages and curved arrows so the electrons, bonds and atoms actually move"]
+        elif explicit and not good(sc):
             errs = errs + ["it is not an animation — use kind 'sim' (canvas / scene3d / a model) so the picture moves step by step"]
         history += [e for e in errs if e not in history]
         if better(sc, errs, redo):
@@ -5972,6 +6023,17 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "", fo
               "valence electrons: 3 bonds + 1 lone pair), its shape (sp³, pyramidal like NH₃; sp² and planar when conjugated) and "
               "what stabilises it (−I / −M groups, resonance, more s-character). A carbocation is the opposite: the bond's pair "
               "leaves WITH the leaving group, so carbon is left with only 6 electrons.\n"
+              "CARBOCATIONS — show HOW they form, never just the final ion. (a) Heterolysis (SN1/E1 step 1): tert-butyl bromide "
+              "[CH3:1][C:2]([CH3:3])([CH3:4])[Br:5], ONE arrow {\"from\":\"2-5\",\"to\":\"5\"} (the C–Br pair goes onto Br, the "
+              "more electronegative atom) → stage 2 [CH3:1][C+:2]([CH3:3])[CH3:4] + [Br-:5]. (b) From an alcohol with acid: "
+              "stage 1 [CH3:1][C:2]([CH3:3])([CH3:4])[OH:5] + [H:6][O+:7]([H:8])[H:9], arrows {\"from\":\"lp:5\",\"to\":\"5-6\"} "
+              "and {\"from\":\"6-7\",\"to\":\"7\"}; stage 2 the oxonium ion [CH3:1][C:2]([CH3:3])([CH3:4])[OH+:5][H:6] + water "
+              "[O:7]([H:8])[H:9], arrow {\"from\":\"2-5\",\"to\":\"5\"}; stage 3 [CH3:1][C+:2]([CH3:3])[CH3:4] + water [OH:5][H:6] "
+              "+ [O:7]([H:8])[H:9]. (c) From an alkene + H–X: propene [CH2:1]=[CH:2][CH3:5] + [H:3][Br:4]; the C=C π pair → the H "
+              "({\"from\":\"1-2\",\"to\":\"1-3\"}) and the H–Br pair → Br ({\"from\":\"3-4\",\"to\":\"4\"}) → stage 2 "
+              "[CH2:1]([H:3])[CH+:2][CH3:5] + [Br-:4]: H adds to the CH2 end, so the + sits on the MORE substituted carbon (Markovnikov). Then say: the carbon that lost the pair has only 6 valence electrons and an EMPTY p "
+              "orbital, it is sp² and planar (120°), and stability is 3° > 2° > 1° > methyl (hyperconjugation, +I) with allylic / "
+              "benzylic ions stabilised by resonance; add a rearrangement stage (1,2-hydride or methyl shift) when it applies.\n"
               "Use 'board' or 'graph' kinds for other chemistry (equilibria, kinetics graphs, electrochemistry, titration curves, "
               "MO diagrams). Energy-profile (reaction-coordinate) diagrams: kind 'graph', x = progress of reaction 0 to 10, this "
               "expr with the three energy levels put in as numbers — R reactants, T transition state (the peak, exactly at x = 5), "
@@ -7137,6 +7199,9 @@ def chat(req: ChatRequest):
     if plain_q and re.search(r"\b[a-z]{1,3}\d", q):          # 'ch4', 'nh3', 'h2o' typed in lower case → CH4, NH3, H2O
         q2 = fix_formula_case(q)
         if q2 != q: print(f"[chem] formula case fixed: {q[:60]} → {q2[:60]}"); q = q2
+    if plain_q:
+        q2 = fix_chem_words(q)
+        if q2 != q: print(f"[chem] words fixed: {q[:60]} → {q2[:60]}"); q = q2
     # "give animation", "animate it", "show it as a simulation": animate the problem asked just before
     scene_q = q
     if re.search(r'\b(animat\w*|simulat\w*|visuali[sz]\w*|visual|show (it|me|this|that)|demo|video)\b', q, re.I):
