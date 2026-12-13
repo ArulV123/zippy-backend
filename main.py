@@ -5592,7 +5592,7 @@ def _plan_scene(query: str, language: str, need3d: bool) -> str:
 
 def make_scene(query: str, language: str, ctx: str = "", solution: str = "", explicit: bool = False, budget: float = 100,
                max_rounds: int = 4, seed: dict | None = None, seed_errs: list | None = None, progress=None,
-               give_best: bool = False, no_exact: bool = False) -> dict | None:
+               give_best: bool = False, no_exact: bool = False, edit: str = "") -> dict | None:
     """A visual explanation that gets better every round until it is right.
     Each round: REPAIR the best version so far (keeping everything that is right) → strict review → second opinion on
     complaints that survive a fix. Only when the reviewer says the animation is wrong at its core ("redo") is it thrown
@@ -5630,6 +5630,8 @@ def make_scene(query: str, language: str, ctx: str = "", solution: str = "", exp
               "and a sim, graph or geometry that shows this exact problem.)")
     best, best_errs, best_redo = (seed, list(seed_errs or []), False) if seed else (None, None, False)
     history: list[str] = list(seed_errs or [])           # every mistake ever found: no version may bring one back
+    edit_pending = bool(edit and seed)                    # the student asked to change the animation they are looking at
+    if edit_pending: history = []
     stale, builds, redos, last_body = 0, 0, 0, ""
     fresh = best is None                                  # build from scratch (first time, or after a 'redo' verdict)
     plan = ""
@@ -5660,16 +5662,26 @@ def make_scene(query: str, language: str, ctx: str = "", solution: str = "", exp
             fresh = False
         else:                                             # 1b. repair the best version: keep what's right, fix what's flagged
             if not best_errs: break
-            say(f"Improving it: fixing {len(best_errs)} problem{'s' if len(best_errs) != 1 else ''} the checker found (round {rnd})…")
-            fix = ("\n\nA STRICT REVIEWER CHECKED YOUR PREVIOUS ANIMATION (given below) AND FOUND THESE MISTAKES. Think about why each "
-                   "one is wrong and what the correct science is, then fix every one: " + " | ".join(best_errs) +
-                   ("\nMistakes found in earlier versions that must NOT come back: " + " | ".join(h for h in history if h not in best_errs)[:1500]
-                    if len(history) > len(best_errs) else ""))
-            sc = _make_scene(base_q + fix, language, ctx, solution, force=explicit and not good(best), prev=best, think="medium")
+            if edit_pending:                              # an edit: first apply the STUDENT's change to the version they saw
+                say("Applying your change to the animation…")
+                fix = ("\n\nTHE STUDENT WATCHED YOUR PREVIOUS ANIMATION (given below) AND ASKED FOR THIS CHANGE: " + edit[:600] +
+                       "\nApply it FULLY — add the stages, arrows, objects, steps and board lines it needs, change what it asks to "
+                       "change, remove what it asks to remove — and keep everything else that is right. The steps must narrate "
+                       "the new parts as they happen. Every fact must still be scientifically correct.")
+            else:
+                say(f"Improving it: fixing {len(best_errs)} problem{'s' if len(best_errs) != 1 else ''} the checker found (round {rnd})…")
+                fix = ("\n\nA STRICT REVIEWER CHECKED YOUR PREVIOUS ANIMATION (given below) AND FOUND THESE MISTAKES. Think about why each "
+                       "one is wrong and what the correct science is, then fix every one: " + " | ".join(best_errs) +
+                       ("\nMistakes found in earlier versions that must NOT come back: " + " | ".join(h for h in history if h not in best_errs)[:1500]
+                        if len(history) > len(best_errs) else ""))
+            sc = _make_scene(base_q + fix, language, ctx, solution, force=edit_pending or (explicit and not good(best)), prev=best, think="medium")
             if sc is None:
                 stale += 1
                 if stale >= 2: break
                 continue
+            if edit_pending:                              # the edited version replaces the old one, whatever the checker says next
+                edit_pending = False
+                best, best_errs, best_redo = None, None, False
         # 2. check it (skip when nothing changed)
         body = _scene_body(sc)
         if body == last_body:
@@ -5947,6 +5959,19 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "", fo
               "arrow2… (on the stage being shown), aN (the atom numbered N), lpN (its lone pairs), mol0, mol1…, label. Be exact: "
               "rate-determining step, SN2 inversion of configuration (Walden), SN1 racemisation, carbocation stability (3° > 2° > 1°), "
               "Markovnikov, Zaitsev, why a group is a good leaving group.\n"
+              "CARBANIONS and anything where a PROTON IS REMOVED (deprotonation, enolate formation, acidity of a C–H, "
+              "heterolysis of a C–H bond): write the hydrogen that leaves as its OWN numbered atom on its carbon, e.g. acetone "
+              "[CH3:2][C:3](=[O:4])[CH2:5][H:6]. Stage 1 arrows: the base's lone pair → that H ({\"from\":\"lp:1\",\"to\":\"1-6\"}) "
+              "and the C–H bond's electron pair → onto the carbon ({\"from\":\"5-6\",\"to\":\"5\"}). Stage 2: the carbanion "
+              "[CH2-:5] (the page draws its new lone pair, glowing, and the − charge) and the base now holding the proton "
+              "([OH:1][H:6] = water); the page moves the proton visibly away. Heterolysis with no base: [CH3:1][H:2] → [CH3-:1] + "
+              "[H+:2] with ONE arrow {\"from\":\"1-2\",\"to\":\"1\"} — both bonding electrons stay on carbon, the proton leaves "
+              "with none. When it applies, add a resonance stage (enolate: carbon's lone pair → the C–C bond, {\"from\":\"lp:5\","
+              "\"to\":\"3-5\"}, and the C=O π pair → onto O, {\"from\":\"3-4\",\"to\":\"4\"}). Say clearly: WHICH electrons move "
+              "(the two from the C–H bond), WHERE they end up (a lone pair on carbon), why carbon becomes negative (it now owns 5 "
+              "valence electrons: 3 bonds + 1 lone pair), its shape (sp³, pyramidal like NH₃; sp² and planar when conjugated) and "
+              "what stabilises it (−I / −M groups, resonance, more s-character). A carbocation is the opposite: the bond's pair "
+              "leaves WITH the leaving group, so carbon is left with only 6 electrons.\n"
               "Use 'board' or 'graph' kinds for other chemistry (equilibria, kinetics graphs, electrochemistry, titration curves, "
               "MO diagrams). Energy-profile (reaction-coordinate) diagrams: kind 'graph', x = progress of reaction 0 to 10, this "
               "expr with the three energy levels put in as numbers — R reactants, T transition state (the peak, exactly at x = 5), "
@@ -6900,7 +6925,7 @@ JOB_ROUNDS = int(os.getenv("ANIM_JOB_ROUNDS", "4"))     # repair rounds per back
 JOB_SECONDS = float(os.getenv("ANIM_JOB_SECONDS", "180"))
 
 def _run_scene_job(jid: str, query: str, lang: str, ctx: str, solution: str, explicit: bool, autoplay: bool,
-                   seed: dict | None = None, seed_errs: list | None = None):
+                   seed: dict | None = None, seed_errs: list | None = None, edit: str = ""):
     """Builds, checks and improves the animation for a fixed number of rounds. If it passes → done. If not → 'paused':
     the best version so far is shown with what the checker still flags, and the page offers 'Continue building',
     which carries on from exactly that version (nothing is thrown away, no quota spent until the user asks)."""
@@ -6909,7 +6934,8 @@ def _run_scene_job(jid: str, query: str, lang: str, ctx: str, solution: str, exp
         with JOBS_LOCK: job["note"] = s
     try:
         sc = make_scene(query, lang, ctx, solution=solution, explicit=explicit, budget=JOB_SECONDS, max_rounds=JOB_ROUNDS,
-                        seed=seed, seed_errs=seed_errs, progress=note, give_best=True)
+                        seed=seed, seed_errs=seed_errs, progress=note, give_best=True, edit=edit,
+                        no_exact=bool(edit) or "CHANGE THE STUDENT ASKED FOR" in query)
         if sc is None and seed: sc = {**seed, "_errs": list(seed_errs or [])}
         if sc and not sc.get("_errs"):
             if solution: sc["solution"] = solution[:9000]
@@ -6935,15 +6961,44 @@ def _run_scene_job(jid: str, query: str, lang: str, ctx: str, solution: str, exp
                                    error="Stopped — something went wrong while building it")
 
 def start_scene_job(query: str, lang: str, ctx: str, solution: str, explicit: bool, autoplay: bool,
-                    seed: dict | None = None, seed_errs: list | None = None) -> str:
+                    seed: dict | None = None, seed_errs: list | None = None, edit: str = "") -> str:
     jid = uuid.uuid4().hex[:16]
     with JOBS_LOCK:
         cut = time.time() - 60 * 60
         for k in [k for k, v in SCENE_JOBS.items() if v["created"] < cut]: SCENE_JOBS.pop(k, None)
         SCENE_JOBS[jid] = {"status": "working", "scene": None, "error": None, "created": time.time(), "note": "",
                            "args": (query, lang, ctx, solution, explicit, autoplay)}
-    threading.Thread(target=_run_scene_job, args=(jid, query, lang, ctx, solution, explicit, autoplay, seed, seed_errs), daemon=True).start()
+    threading.Thread(target=_run_scene_job, args=(jid, query, lang, ctx, solution, explicit, autoplay, seed, seed_errs, edit), daemon=True).start()
     return jid
+
+class SceneEditRequest(BaseModel):
+    scene: dict                        # the animation as the page shows it (the version the student wants changed)
+    edit: str                          # what to change, in the student's words
+    query: str = ""                    # the question the animation answers
+    language: str = "English"
+
+_SCENE_KEYS = ("title", "kind", "board", "steps", "answer", "explain", "sim", "graph", "geometry")
+
+@app.post("/scene/edit")
+def scene_edit(req: SceneEditRequest):
+    """'Change this animation': start from the exact version on screen, apply the student's change, check it again.
+    Runs as a background job like any other animation, so the page shows progress and the result the same way."""
+    edit = re.sub(r"\s+", " ", req.edit or "").strip()[:600]
+    if len(edit) < 2: return {"error": "Say what you would like to change in the animation."}
+    sc = {k: req.scene.get(k) for k in _SCENE_KEYS if req.scene.get(k) is not None}
+    try: size = len(json.dumps(sc, ensure_ascii=False))
+    except Exception: return {"error": "This animation could not be read — ask the question again to rebuild it."}
+    if size > 250_000 or not isinstance(sc.get("steps"), list) or not isinstance(sc.get("board"), list):
+        return {"error": "This animation could not be read — ask the question again to rebuild it."}
+    if isinstance(sc.get("explain"), str):                 # the checker's old warning is not part of the animation
+        sc["explain"] = re.sub(r"^> ⚠️ \*\*Checker's note:\*\*.*?\n\n", "", sc["explain"], flags=re.S)
+    base = (req.query or sc.get("title") or "").strip()[:1500]
+    query = f"{base}\n\nCHANGE THE STUDENT ASKED FOR (the animation must now do this): {edit}"
+    lang = (req.language or "English").strip()[:40]
+    jid = start_scene_job(query, lang, "", "", True, False, seed=sc,
+                          seed_errs=["the student's change is not in the animation yet: " + edit[:300]], edit=edit)
+    print(f"[scene edit] {jid}: {edit[:100]}")
+    return {"jid": jid}
 
 @app.post("/scene/{jid}/continue")
 def scene_continue(jid: str):
