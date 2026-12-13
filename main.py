@@ -2532,7 +2532,10 @@ def wants_animation(q: str) -> bool:
 
 def scene_wanted(q: str) -> bool:
     if wants_animation(q): return True                                 # asked for an animation: always make one (a custom one if no model fits)
-    if _SYM_RE.search(q) and any(re.search(rx, q, re.I) for _, rx in _SYM_SOLIDS): return True   # planes of symmetry: drawn exactly in 3D
+    if _LOOP_RE.search(q) and re.search(r"\b(ball|block|car|bead|object|body|particle|cart|trolley|toy|coaster|track)\b", q, re.I):
+        return True                                                    # a ball on a vertical loop: it really rides the track
+    if (_SYM_RE.search(q) or _POS_RE.search(q)) and any(re.search(rx, q, re.I) for _, rx in _SYM_SOLIDS + _SYM_MOLS):
+        return True                                                    # planes of symmetry (solids, molecules): drawn exactly in 3D
     if auto_element(q) and (TEACH_RE.search(q) or VIS_ASK_RE.search(q) or re.search(
             r"\b(structure|configuration|distribution|shells?|arrangement|electrons?|model|diagram|show|draw|valenc\w*|orbitals?)\b", q, re.I)):
         return True                                                    # the atom of an element: its exact shells and configuration
@@ -3495,8 +3498,11 @@ def _cv_obj(o: dict, i: int, ids: set) -> dict | None:
     for k in ("color", "fill"):
         c = str(o.get(k) or "").strip().lower()
         if c in CV_COLORS or re.match(r"^#[0-9a-f]{6}$", c): out[k] = c
-    for k, n in (("text", 80), ("label", 50), ("expr", 90), ("xl", 24), ("yl", 24)):
+    for k, n in (("text", 80), ("label", 50), ("expr", 90), ("xl", 24), ("yl", 24), ("fx", 90), ("fy", 90), ("polar", 90)):
         if o.get(k) is not None and str(o[k]).strip(): out[k] = str(o[k]).strip()[:n]
+    if t == "curve" and isinstance(o.get("tr"), list) and len(o["tr"]) == 2:          # parameter range of an equation-drawn curve
+        a_, b_ = _num(o["tr"][0], -1e4, 1e4), _num(o["tr"][1], -1e4, 1e4)
+        if a_ is not None and b_ is not None and b_ > a_: out["tr"] = [a_, b_]
     if str(o.get("anchor") or "") in ("start", "middle", "end"): out["anchor"] = o["anchor"]
     if t == "path": out["d"] = re.sub(r"\s+", " ", o["d"].strip())
     if t == "ray" and isinstance(o.get("aim") or o.get("to"), (list, tuple)):           # aim at a point: the angle is worked out exactly
@@ -3507,7 +3513,7 @@ def _cv_obj(o: dict, i: int, ids: set) -> dict | None:
     for k in ("dash", "on", "closed", "split", "open", "white", "mirror", "stop"):
         if o.get(k) is not None: out[k] = bool(o[k])
     if isinstance(o.get("pts"), list):
-        pts = [_cvpt(p_) for p_ in o["pts"][:80] if isinstance(p_, (list, tuple)) and len(p_) >= 2]
+        pts = [_cvpt(p_) for p_ in o["pts"][:120] if isinstance(p_, (list, tuple)) and len(p_) >= 2]
         out["pts"] = [p_ for p_ in pts if p_]
     if isinstance(o.get("shells"), list): out["shells"] = [int(_num(x, 0, 32, 0)) for x in o["shells"][:7]]
     if t == "atom":                                           # an element's atom always gets its REAL shells, whatever was written
@@ -3528,9 +3534,17 @@ def _cv_obj(o: dict, i: int, ids: set) -> dict | None:
     if isinstance(mv, dict):
         m = {}
         if isinstance(mv.get("along"), list):
-            pts = [_cvpt(p_) for p_ in mv["along"][:30] if isinstance(p_, (list, tuple)) and len(p_) >= 2]
+            pts = [_cvpt(p_) for p_ in mv["along"][:120] if isinstance(p_, (list, tuple)) and len(p_) >= 2]
             if len([p_ for p_ in pts if p_]) >= 2: m["along"] = [p_ for p_ in pts if p_]
-        if mv.get("speed") is not None: m["speed"] = _num(mv["speed"], -400, 400, 60)
+        if mv.get("on"):                                               # ride on another object (a loop, a road, an orbit) — or several in a row
+            m["on"] = ([re.sub(r"\W", "", str(x))[:24] for x in mv["on"][:8] if str(x).strip()] if isinstance(mv["on"], list)
+                       else re.sub(r"\W", "", str(mv["on"]))[:24])
+        if mv.get("speed") is not None: m["speed"] = _num(mv["speed"], -600, 600, 60)
+        for k_, lo_, hi_ in (("g", 0, 3000), ("start", 0, 1), ("inset", -40, 40), ("dir", -1, 1)):
+            if mv.get(k_) is not None:
+                v_ = _num(mv[k_], lo_, hi_)
+                if v_ is not None: m[k_] = v_
+        if mv.get("stop"): m["stop"] = True
         if mv.get("loop") is False: m["loop"] = False
         if mv.get("flow"): m["flow"] = True
         if m: out["move"] = m
@@ -3650,6 +3664,16 @@ def _s3_obj(o: dict, i: int, ids: set) -> dict | None:
         if o.get(k): out[k] = re.sub(r"\W", "", str(o[k]))[:12]
     if isinstance(o.get("names"), list): out["names"] = [str(x).strip()[:30] for x in o["names"][:6] if str(x).strip()]
     if o.get("dash"): out["dash"] = True
+    mv = o.get("move")
+    if isinstance(mv, dict) and mv.get("on"):                     # ride along a curve: a helix, a spiral, a 3D track
+        mm = {"on": [re.sub(r"\W", "", str(x))[:12] for x in mv["on"][:8] if str(x).strip()] if isinstance(mv["on"], list)
+                    else re.sub(r"\W", "", str(mv["on"]))[:12]}
+        for k_, lo_, hi_ in (("speed", -60, 60), ("g", 0, 200), ("start", 0, 1), ("dir", -1, 1)):
+            if mv.get(k_) is not None:
+                v_ = _num(mv[k_], lo_, hi_)
+                if v_ is not None: mm[k_] = v_
+        if mv.get("loop") is False: mm["loop"] = False
+        out["move"] = mm
     return out
 
 def sanitize_scene3d(sd: dict) -> dict | None:
@@ -4780,8 +4804,117 @@ _SYM_SOLIDS = [("cube", r"\bcubes?\b"), ("square_pyramid", r"\b(square|regular) 
                ("cuboid", r"\b(cuboids?|rectangular (box|prism|parallelepiped|block)|brick|match ?box)\b"),
                ("cylinder", r"\bcylinders?\b"), ("cone", r"\bcones?\b"), ("sphere", r"\b(spheres?|ball)\b")]
 
+# ── planes of symmetry of small molecules: atoms and bonds in 3D, each mirror plane (σ) appearing in turn ──
+_SYM_MOLS = [("tetra", r"\b(CH4|CCl4|CF4|SiH4|SiCl4|CBr4|NH4\+?|methane|carbon tetrachloride)\b"),
+             ("pyramidal", r"\b(NH3|PH3|NF3|NCl3|PCl3|AsH3|ammonia)\b"),
+             ("planar3", r"\b(BF3|BCl3|BH3|SO3|AlCl3|boron trifluoride)\b"),
+             ("bent", r"\b(H2O|H2S|OF2|SCl2|water)\b")]
+
+def _mol_symmetry(q: str) -> dict | None:
+    hit = None
+    for k, rx in _SYM_MOLS:
+        m_ = re.search(rx, q, re.I)
+        if m_: hit = (k, m_); break
+    if not hit: return None
+    kind, mm = hit
+    word = mm.group(1)
+    names = {"methane": "CH4", "carbon tetrachloride": "CCl4", "ammonia": "NH3", "boron trifluoride": "BF3", "water": "H2O"}
+    f = names.get(word.lower(), word.upper() if word.islower() else word)
+    els = re.findall(r"([A-Z][a-z]?)(\d*)", f)
+    centre = els[0][0]; outer = els[1][0] if len(els) > 1 else "H"
+    if f in ("H2O", "H2S"): centre, outer = f[2] if f == "H2S" else "O", "H"
+    sub = lambda s: s.translate(str.maketrans("0123456789", "₀₁₂₃₄₅₆₇₈₉"))
+    pretty = sub(f).replace("+", "⁺")
+    R = 1.35
+    objs = [{"id": "A0", "type": "atom", "c": [0, 0, 0], "el": centre, "r": .48, "names": [centre, "central atom"]}]
+    pts = []
+    if kind == "tetra":
+        pts = [[R * x / math.sqrt(3) for x in v] for v in ([1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1])]
+        shape, angle = "tetrahedral", "109.5°"
+    elif kind == "pyramidal":
+        th = math.radians(68)
+        pts = [[R * math.sin(th) * math.cos(math.radians(90 + 120 * i)), R * math.sin(th) * math.sin(math.radians(90 + 120 * i)), -R * math.cos(th)] for i in range(3)]
+        objs.append({"id": "lp", "type": "sphere", "c": [0, 0, .75], "r": .32, "color": "pink", "opacity": .6, "names": ["lone pair"]})
+        shape, angle = "trigonal pyramidal", "107°" if f == "NH3" else "about 100°"
+    elif kind == "planar3":
+        pts = [[R * math.cos(math.radians(90 + 120 * i)), R * math.sin(math.radians(90 + 120 * i)), 0] for i in range(3)]
+        shape, angle = "trigonal planar", "120°"
+    else:
+        a = math.radians(104.5 / 2)
+        pts = [[R * math.sin(a), 0, -R * math.cos(a)], [-R * math.sin(a), 0, -R * math.cos(a)]]
+        objs.append({"id": "lp", "type": "sphere", "c": [0, 0, .7], "r": .3, "color": "pink", "opacity": .55, "names": ["lone pairs"]})
+        shape, angle = "bent", "104.5°" if f == "H2O" else "about 92°"
+    for i, p_ in enumerate(pts):
+        objs.append({"id": f"B{i+1}", "type": "atom", "c": [round(x, 4) for x in p_], "el": outer, "r": .3 if outer == "H" else .42,
+                     "names": [outer, f"{outer} atom"]})
+        objs.append({"id": f"k{i+1}", "type": "bond", "a": [0, 0, 0], "b": [round(x, 4) for x in p_], "order": 1})
+    cross = lambda u, v: [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
+    def unit(v):
+        L_ = math.sqrt(sum(x * x for x in v)) or 1; return [round(x / L_, 5) for x in v]
+    cols = ["blue", "orange", "purple", "green", "red", "teal"]
+    planes, groups = [], []
+    if kind == "tetra":
+        pairs = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)]
+        for k, (i, j) in enumerate(pairs):                  # σd: contains the centre and two outer atoms
+            planes.append({"id": f"s{k+1}", "type": "plane", "normal": unit(cross(pts[i], pts[j])), "c": [0, 0, 0], "w": 3.6, "color": cols[k], "opacity": 0})
+        o_ = outer
+        groups = [(["s1"], f"This plane contains the {centre} atom and two of the {o_} atoms. The other two {o_} atoms sit on opposite sides, as exact mirror images. So it is a plane of symmetry, called a sigma d plane."),
+                  (["s1", "s2", "s3"], f"Every pair of {o_} atoms gives one such plane. Here are three of them."),
+                  ([p["id"] for p in planes], f"Four {o_} atoms can be paired in four choose two, that is six ways. So {pretty} has six planes of symmetry, all passing through the {centre} atom.")]
+        ans = f"{pretty} (tetrahedral) has 6 planes of symmetry (σd) — each contains the {centre} atom and two {outer} atoms."
+        board = [r"\text{each plane} \supset " + centre + r" + 2\ " + outer, r"\binom{4}{2} = 6", r"\text{planes of symmetry} = 6\ (\sigma_d)"]
+    elif kind in ("pyramidal", "bent", "planar3"):
+        vert = [{"id": f"s{i+1}", "type": "plane", "normal": unit(cross(pts[i], [0, 0, 1])), "c": [0, 0, 0], "w": 3.4, "color": cols[i], "opacity": 0}
+                for i in range(len(pts))] if kind != "bent" else \
+               [{"id": "s1", "type": "plane", "normal": [0, 1, 0], "c": [0, 0, 0], "w": 3.4, "color": "blue", "opacity": 0},
+                {"id": "s2", "type": "plane", "normal": [1, 0, 0], "c": [0, 0, 0], "w": 3.4, "color": "orange", "opacity": 0}]
+        planes = vert
+        if kind == "pyramidal":
+            groups = [(["s1"], f"This vertical plane contains the {centre} atom, the lone pair and one {outer} atom. The other two {outer} atoms are mirror images across it."),
+                      (["s1", "s2", "s3"], f"There is one such plane through each {centre}–{outer} bond: three planes of symmetry."),
+                      (["s1", "s2", "s3"], f"There is no horizontal plane: the lone pair is on top and the {outer} atoms below, so top and bottom are not mirror images.")]
+            ans = f"{pretty} (trigonal pyramidal) has 3 planes of symmetry (σv), each through the {centre} atom, the lone pair and one {outer} atom."
+            board = [r"\text{one plane per } " + centre + "-" + outer + r"\text{ bond}", r"\text{no horizontal plane (lone pair)}", r"\text{planes of symmetry} = 3\ (\sigma_v)"]
+        elif kind == "planar3":
+            planes.append({"id": "sh", "type": "plane", "normal": [0, 0, 1], "c": [0, 0, 0], "w": 3.6, "color": "red", "opacity": 0})
+            groups = [(["sh"], "First, the plane of the molecule itself: all four atoms lie in it, so it reflects the molecule onto itself. This is the horizontal plane, sigma h."),
+                      (["s1"], f"Next, a vertical plane through one {centre}–{outer} bond, which swaps the other two {outer} atoms."),
+                      (["sh", "s1", "s2", "s3"], f"There are three such vertical planes, one per bond, plus the molecular plane: four planes of symmetry.")]
+            ans = f"{pretty} (trigonal planar) has 4 planes of symmetry: the molecular plane (σh) and 3 vertical planes (σv)."
+            board = [r"\sigma_h:\ \text{the molecular plane} = 1", r"\sigma_v:\ \text{one per bond} = 3", r"\text{total} = 4"]
+        else:
+            groups = [(["s1"], f"The plane of the molecule contains all three atoms, so it reflects {pretty} onto itself."),
+                      (["s2"], f"The second plane is perpendicular to it and passes through the {centre} atom, cutting the H–{centre}–H angle in half: it swaps the two {outer} atoms."),
+                      (["s1", "s2"], f"So {pretty} has two planes of symmetry, both containing the {centre} atom.")]
+            ans = f"{pretty} (bent) has 2 planes of symmetry (σv): the molecular plane and the plane bisecting the H–{centre}–H angle."
+            board = [r"\sigma_v:\ \text{molecular plane}", r"\sigma_v':\ \text{bisects the bond angle}", r"\text{total} = 2"]
+    objs += planes
+    allp = [p["id"] for p in planes]
+    steps = [{"say": f"Here is {pretty}. It is {shape}, with bond angle {angle}. A plane of symmetry divides the molecule so that one half is the exact mirror image of the other.",
+              "show": "A0", "sim": {"set": [{"id": "camera", "yaw": -30, "pitch": 18}]}}]
+    yaw = -30
+    for i, (ids, say) in enumerate(groups):
+        yaw += 45
+        steps.append({"say": say, "show": ids[-1], "sim": {"set": [{"id": p, "opacity": .5 if p in ids else 0} for p in allp] +
+                                                              [{"id": "camera", "yaw": yaw, "pitch": 26 if i % 2 else 12}]}})
+    steps.append({"say": "Final answer: " + ans.replace("σd", "sigma d").replace("σv", "sigma v").replace("σh", "sigma h"), "show": "",
+                  "sim": {"set": [{"id": "camera", "yaw": yaw + 40, "pitch": 22}]}})
+    s3 = sanitize_scene3d({"scene3d": {"objects": objs, "camera": {"yaw": -30, "pitch": 18, "zoom": 1.1, "spin": 0}, "read": f"planes of symmetry of {pretty}"}})
+    if not s3: return None
+    ok = {o["id"] for o in s3["objects"]}
+    for st in steps: st["sim"] = {"set": _s3_set(st["sim"]["set"], ok)}
+    explain = (f"**Given:** {pretty}, a {shape} molecule (bond angle {angle}).\n\n**To find:** its planes of symmetry.\n\n"
+               "**Idea:** a plane of symmetry (σ) reflects every atom onto an identical atom.\n\n" +
+               "\n\n".join(f"**Step {i+1}:** {s_}" for i, (_, s_) in enumerate(groups)) + "\n\n**Answer:** " + ans)
+    return {"title": f"Planes of symmetry of {pretty}", "kind": "sim", "board": board, "steps": steps, "answer": ans, "explain": explain,
+            "sim": {"model": "scene3d", "params": s3, "vectors": [], "facts": ans}}
+
+_POS_RE = re.compile(r"\b(pos|p\.o\.s)\b", re.I)                        # "pos of ch4": planes of symmetry
+
 def auto_symmetry(q: str) -> dict | None:
-    if not _SYM_RE.search(q): return None
+    if not (_SYM_RE.search(q) or (_POS_RE.search(q) and (any(re.search(rx, q, re.I) for _, rx in _SYM_SOLIDS + _SYM_MOLS)))): return None
+    ms = _mol_symmetry(q)
+    if ms: return ms
     kind = next((k for k, rx in _SYM_SOLIDS if re.search(rx, q, re.I)), None)
     if not kind: return None
     s2 = math.sqrt(2) / 2
@@ -4906,10 +5039,179 @@ def auto_symmetry(q: str) -> dict | None:
     return {"title": f"Planes of symmetry of a {name}", "kind": "sim", "board": board, "steps": steps, "answer": ans, "explain": explain,
             "sim": {"model": "scene3d", "params": s3, "vectors": [], "facts": ans}}
 
+# ── A BALL ON A VERTICAL LOOP (loop-the-loop) — the ball really rides the track, slowing at the top; worked exactly ──
+_LOOP_RE = re.compile(r"\b(vertical (circular )?loop|loop[- ]the[- ]loop|loop(ed)? track|circular loop|roller ?coaster|loop of radius|"
+                      r"(track|ramp|incline)\b.{0,80}\bloop|\bloop\b.{0,80}\b(track|ramp|incline))", re.I)
+
+def auto_loop(q: str) -> dict | None:
+    if not _LOOP_RE.search(q): return None
+    if re.search(r"\b(string|rope|thread|whirl\w*|friction(?!less)|rough|rolling|rolls without|cylinder|ring|disc|disk|sphere rolls|current|wire loop|coil)\b", q, re.I):
+        return None                                                    # strings, friction, rolling bodies: the AI handles these
+    num = r"(\d+(?:\.\d+)?)"
+    def find(pats):
+        for p_ in pats:
+            mm = re.search(p_, q, re.I)
+            if mm:
+                v = float(mm.group(1)); u = (mm.group(2) or "m").lower() if mm.lastindex and mm.lastindex >= 2 else "m"
+                return v / 100 if u == "cm" else v
+        return None
+    R = find([r"radius\s*(?:of\s*)?(?:r\s*=\s*)?" + num + r"\s*(m|cm)\b", r"\br\s*=\s*" + num + r"\s*(m|cm)\b", num + r"\s*(m|cm)\s*radius"])
+    h = find([r"height\s*(?:of\s*)?(?:h\s*=\s*)?" + num + r"\s*(m|cm)\b", r"\bh\s*=\s*" + num + r"\s*(m|cm)\b", num + r"\s*(m|cm)\s*(?:high|above)"])
+    vb = find([r"(?:speed|velocity)\s*(?:of\s*)?(?:v\s*=\s*)?" + num + r"\s*(m/s|cm/s|m s)"])
+    if vb is not None and re.search(r"cm\s*/\s*s", q, re.I): vb /= 100
+    mass = _qnum(r"(?:mass|of)\s*(?:of\s*)?(\d+(?:\.\d+)?)\s*(kg)\b", q) or (_qnum(r"(\d+(?:\.\d+)?)\s*(g)\b(?!\s*=)", q) or 0) / 1000 or None
+    g = _qnum(r"\bg\s*=\s*(\d+(?:\.\d+)?)", q) or 9.8
+    fmt = lambda v: _fmt(v, 2)
+    # what happens: does it complete the loop?
+    hh = h if h is not None else (vb * vb / (2 * g) if vb is not None else None)      # equivalent release height
+    sym = R is None
+    Rv = R or 1.0
+    comp = True if hh is None else hh >= 2.5 * Rv - 1e-9
+    # ---- the picture: ramp → loop → exit, one track; the ball rides it with energy-conserving speed ----
+    ybot, cx = 360.0, 420.0
+    ratio = (hh / Rv) if hh is not None else 2.5
+    Rp = min(88.0, 300.0 / max(ratio, 2.0)); Hp = ratio * Rp; cy = ybot - Rp
+    ramp = [(60 + (cx - 60) * t / 24, ybot - Hp * (1 + math.cos(math.pi * t / 24)) / 2) for t in range(25)]
+    loop_pts = [(cx + Rp * math.cos(math.pi / 2 - i * 2 * math.pi / 48), cy + Rp * math.sin(math.pi / 2 - i * 2 * math.pi / 48)) for i in range(49)]
+    exitp = [(cx + 20 * i, ybot) for i in range(1, 11)]
+    track = ramp + loop_pts[1:] + exitp
+    gpx = 420.0
+    detach_note = ""
+    if comp:
+        path = track
+    else:                                   # it does not make it round: rides up the loop, then leaves the track (or slides back)
+        rel = hh / Rv
+        if rel <= 1:                         # never above the centre: it rises to height h and slides back
+            ang = math.acos(max(-1, min(1, 1 - rel)))       # angle from the bottom
+            k = max(1, int(48 * ang / (2 * math.pi)))
+            up = ramp + loop_pts[1:k + 1]
+            path = up + up[::-1]
+            detach_note = f"It only rises to {fmt(hh)} m, below the centre of the loop, so it stops and slides back down."
+        else:                                # R < h < 2.5R: the normal force becomes zero and it falls off the track
+            cphi = (2 * rel - 2) / 3                         # φ from the top where N = 0
+            th_b = math.pi - math.acos(cphi)                 # angle from the bottom
+            k = max(1, int(48 * th_b / (2 * math.pi)))
+            up = ramp + loop_pts[1:k + 1]
+            # projectile from the detach point, tangent velocity, until it is back on the track or the floor
+            a = math.pi / 2 - k * 2 * math.pi / 48
+            Rc = Rp - 9                                                # the ball's centre rides one radius inside the track
+            px, py = cx + Rc * math.cos(a), cy + Rc * math.sin(a)
+            v2 = max(1.0, 2 * gpx * (Hp - (ybot - py)))
+            vv = math.sqrt(v2); tx, ty = math.sin(a), -math.cos(a)                  # direction of travel (anticlockwise on screen)
+            vx, vy = vv * tx, vv * ty
+            proj = []
+            for i in range(1, 60):
+                t = i * 0.03; x_, y_ = px + vx * t, py + vy * t + 0.5 * gpx * t * t
+                if y_ >= ybot - 9 or (i > 8 and math.hypot(x_ - cx, y_ - cy) >= Rc + 1): break
+                proj.append((x_, y_))
+            path = up + proj
+            ht = Rv * (1 + cphi)
+            detach_note = (f"Above {fmt(ht)} m the track can no longer push on it: the normal force becomes zero and it leaves the track, "
+                           "falling inside the loop like a projectile.")
+    r2 = lambda p_: [round(p_[0], 1), round(p_[1], 1)]
+    def ride(P, r=9.0):                        # the ball's centre sits one radius off the track, on its inner side
+        out_ = []
+        for i, (x_, y_) in enumerate(P):
+            a_, b_ = P[max(0, i - 1)], P[min(len(P) - 1, i + 1)]
+            dx, dy = b_[0] - a_[0], b_[1] - a_[1]; L_ = math.hypot(dx, dy) or 1
+            out_.append((x_ + dy / L_ * r, y_ - dx / L_ * r))
+        return out_
+    if comp: path = ride(path)
+    else:
+        n_up = len(up); rid = ride(up)
+        path = rid + (rid[::-1] if path[n_up:] == up[::-1] else path[n_up:])
+    vb_px = math.sqrt(2 * gpx * Hp)
+    objs = [{"id": "track", "type": "curve", "pts": [r2(p_) for p_ in track], "color": "gray", "names": ["track", "loop", "ramp"]},
+            {"id": "floor", "type": "line", "x": 20, "y": ybot + 9, "x2": 630, "y2": ybot + 9, "color": "gray"},
+            {"id": "ball", "type": "circle", "x": 60, "y": round(ybot - Hp, 1), "r": 9, "fill": "red", "color": "red",
+             "move": {"along": [r2(p_) for p_ in path][:120], "speed": round(vb_px, 1), "g": gpx, "loop": False}, "names": ["ball", "object", "block"]},
+            {"id": "O", "type": "dot", "x": cx, "y": round(cy, 1), "color": "black", "names": ["centre"]},
+            {"id": "Rl", "type": "line", "x": cx, "y": round(cy, 1), "x2": round(cx + Rp, 1), "y2": round(cy, 1), "dash": True, "color": "black",
+             "label": "R" if sym else f"R = {fmt(R)} m", "names": ["radius"]},
+            {"id": "hdim", "type": "line", "x": 40, "y": ybot, "x2": 40, "y2": round(ybot - Hp, 1), "dash": True, "color": "blue",
+             "label": "h" if h is None and vb is None else f"h = {fmt(hh)} m", "names": ["height", "h"]},
+            {"id": "T", "type": "dot", "x": cx, "y": round(cy - Rp, 1), "color": "purple", "names": ["top of the loop", "top"]},
+            {"id": "mg", "type": "arrow", "x": cx, "y": round(cy - Rp, 1), "x2": cx, "y2": round(cy - Rp + 46, 1), "color": "orange", "label": "mg",
+             "names": ["weight", "mg", "gravity"]},
+            {"id": "N", "type": "arrow", "x": cx + 14, "y": round(cy - Rp, 1), "x2": cx + 14, "y2": round(cy - Rp + 34, 1), "color": "teal", "label": "N",
+             "names": ["normal force", "N", "reaction"]},
+            {"id": "vt", "type": "arrow", "x": cx, "y": round(cy - Rp - 12, 1), "x2": cx - 55, "y2": round(cy - Rp - 12, 1), "color": "green",
+             "label": "v_top", "names": ["speed at the top", "v top"]},
+            {"id": "vbot", "type": "arrow", "x": cx - 20, "y": ybot + 22, "x2": cx + 40, "y2": ybot + 22, "color": "green", "label": "v_bottom",
+             "names": ["speed at the bottom", "v bottom"]}]
+    gR = g * Rv
+    vt_min, vb_min, h_min = math.sqrt(gR), math.sqrt(5 * gR), 2.5 * Rv
+    Rs = "R" if sym else fmt(R)
+    st = [{"say": "A ball is let go on a smooth track that runs down a ramp and into a vertical loop. Watch it ride round the loop: "
+                  "it slows down as it climbs and speeds up again as it comes down.", "show": "ball"},
+          {"say": "The loop has radius R and the ball starts at height h above the bottom.", "show": "Rl", "set": [{"id": "hdim", "opacity": 1}]},
+          {"say": "The hardest point is the top of the loop. There, both the weight m g and the push of the track N point straight "
+                  "down, towards the centre.", "show": "T", "set": [{"id": "mg", "opacity": 1}, {"id": "N", "opacity": 1}]},
+          {"say": "Together they give the centripetal force: m g plus N equals m v squared over R. The track can only push, so N can "
+                  "not be negative. The slowest it can go is when N is zero, so v at the top must be at least root g R.", "show": "vt",
+           "set": [{"id": "vt", "opacity": 1}]},
+          {"say": "Energy is conserved on a smooth track. Going from the bottom to the top it climbs 2 R, so v bottom squared equals "
+                  "v top squared plus 4 g R, which gives at least 5 g R: v bottom must be at least root 5 g R.", "show": "vbot",
+           "set": [{"id": "vbot", "opacity": 1}]},
+          {"say": "Released from rest, m g h equals half m v bottom squared, so h must be at least 5 R over 2: two and a half times "
+                  "the radius.", "show": "hdim"}]
+    board = [r"\text{top: } mg + N = \frac{mv_t^2}{R},\; N \ge 0 \Rightarrow v_t \ge \sqrt{gR}",
+             r"\tfrac12 m v_b^2 = \tfrac12 m v_t^2 + mg(2R) \Rightarrow v_b \ge \sqrt{5gR}",
+             r"mgh = \tfrac12 m v_b^2 \Rightarrow h \ge \tfrac{5}{2}R"]
+    ans_parts = []
+    if sym:
+        ans_parts.append("minimum height h = 5R/2 (released from rest); minimum speed at the bottom √(5gR), at the top √(gR)")
+    else:
+        board.append(f"R = {fmt(R)}\\,\\text{{m}}:\\; h_{{min}} = {fmt(h_min)}\\,\\text{{m}},\\; v_{{b,min}} = \\sqrt{{5\\times{fmt(g)}\\times{fmt(R)}}} = {fmt(vb_min)}\\,\\text{{m/s}},"
+                     f"\\; v_{{t,min}} = {fmt(vt_min)}\\,\\text{{m/s}}")
+        st.append({"say": f"Here R is {fmt(R)} metres, so the minimum height is {fmt(h_min)} metres, the ball needs at least {fmt(vb_min)} metres "
+                          f"per second at the bottom, and at least {fmt(vt_min)} metres per second at the top.", "show": "L4"})
+        ans_parts.append(f"h_min = 2.5R = {fmt(h_min)} m; v_bottom ≥ √(5gR) = {fmt(vb_min)} m/s; v_top ≥ √(gR) = {fmt(vt_min)} m/s")
+    if hh is not None and not sym:
+        if comp:
+            vt = math.sqrt(max(0.0, 2 * g * (hh - 2 * Rv)))
+            line = (f"h = {fmt(hh)} \\ge {fmt(h_min)}:\\; v_t = \\sqrt{{2g(h-2R)}} = {fmt(vt)}\\,\\text{{m/s}}")
+            say = (f"With {'h' if h is not None else 'the given speed, equivalent to h'} = {fmt(hh)} metres, which is at least {fmt(h_min)}, the ball DOES go round. "
+                   f"At the top its speed is root of 2 g times h minus 2 R, which is {fmt(vt)} metres per second.")
+            if mass:
+                Nt = mass * (vt * vt / Rv - g); Nb = mass * (2 * g * hh / Rv + g)
+                line += f",\\; N_{{top}} = m(\\tfrac{{v_t^2}}{{R}} - g) = {fmt(Nt)}\\,\\text{{N}},\\; N_{{bottom}} = m(g + \\tfrac{{v_b^2}}{{R}}) = {fmt(Nb)}\\,\\text{{N}}"
+                say += f" The track pushes with {fmt(Nt)} newtons at the top and {fmt(Nb)} newtons at the bottom."
+                ans_parts.append(f"N_top = {fmt(Nt)} N, N_bottom = {fmt(Nb)} N")
+            ans_parts.insert(0, f"it completes the loop (h = {fmt(hh)} m ≥ {fmt(h_min)} m), v_top = {fmt(vt)} m/s")
+        else:
+            line = f"h = {fmt(hh)} < {fmt(h_min)}:\\;\\text{{it does not complete the loop}}"
+            say = f"Here h is only {fmt(hh)} metres, less than {fmt(h_min)}, so the ball does NOT make it round. " + detach_note
+            ans_parts.insert(0, f"it does NOT complete the loop (h = {fmt(hh)} m < {fmt(h_min)} m)")
+        board.append(line)
+        st.append({"say": say, "show": "ball"})
+    ans = "; ".join(ans_parts)
+    st.append({"say": "So the rule to remember: a ball on a smooth vertical loop needs at least root g R at the top, root 5 g R at the "
+                      "bottom, and must start at least two and a half radii high.", "show": ""})
+    cv = sanitize_canvas({"canvas": {"objects": objs, "read": "ball on a vertical loop: energy + centripetal force"}})
+    if not cv: return None
+    ids = {o["id"] for o in cv["objects"]}
+    steps = []
+    for s_ in st:
+        o_ = {"say": s_["say"], "show": s_.get("show", "") if s_.get("show", "") in ids or re.match(r"^L\d+$", s_.get("show", "")) else ""}
+        ch = [c for c in s_.get("set", []) if c["id"] in ids]
+        if ch: o_["sim"] = {"set": ch}
+        steps.append(o_)
+    explain = ("**Set-up:** a smooth track: a ramp from height h into a vertical loop of radius R"
+               + (f" (R = {fmt(R)} m" + (f", h = {fmt(h)} m" if h is not None else "") + (f", v = {fmt(vb)} m/s at the bottom" if vb is not None else "") + ")" if not sym else "") + ".\n\n"
+               "**Step 1 — At the top**, weight and normal force both point to the centre:\n\n$$mg + N = \\frac{mv_t^2}{R}$$\n\n"
+               "The track can only push (N ≥ 0), so $$v_t \\ge \\sqrt{gR}$$\n\n"
+               "**Step 2 — Energy, bottom to top** (it climbs 2R):\n\n$$\\tfrac12 m v_b^2 = \\tfrac12 m v_t^2 + mg(2R) \\Rightarrow v_b \\ge \\sqrt{5gR}$$\n\n"
+               "**Step 3 — Release height** (from rest):\n\n$$mgh = \\tfrac12 m v_b^2 \\Rightarrow h \\ge \\tfrac52 R$$\n\n" +
+               ("".join(f"**Step {i+4}:**\n\n$${b}$$\n\n" for i, b in enumerate(board[3:]))) +
+               (detach_note + "\n\n" if detach_note else "") + "**Answer:** " + ans + ".")
+    return {"title": "Ball on a vertical loop", "kind": "sim", "board": board, "steps": steps, "answer": ans, "explain": explain,
+            "sim": {"model": "canvas", "params": cv, "vectors": [], "facts": ans}}
+
 def exact_scene(query: str, language: str) -> dict | None:
     """Problems Zippy draws exactly itself. English narration only (other languages go to the AI, which translates)."""
     if language and not language.lower().startswith("en"): return None
-    for name, fn in (("step", auto_step), ("ladder", auto_ladder), ("symmetry", auto_symmetry)):
+    for name, fn in (("step", auto_step), ("ladder", auto_ladder), ("symmetry", auto_symmetry), ("loop", auto_loop)):
         try:
             sc = fn(query)
             if sc:
@@ -5211,6 +5513,38 @@ def _confirm_errors(query: str, sc: dict, errs: list[str]) -> list[str]:
     if len(keep) < len(errs): print(f"[confirm] {len(errs) - len(keep)} false alarm(s) dropped, {len(keep)} real")
     return keep
 
+_MOTION_RE = re.compile(r"\b(mov\w*|travel\w*|tracks?|paths?|orbit\w*|spiral\w*|helix|helical|loops?|roll\w*|slid\w*|falls?|falling|"
+                        r"trajector\w*|rotat\w*|revolv\w*|spin\w*|flow\w*|circular motion|swing\w*|oscillat\w*|bounc\w*|projectile|"
+                        r"race|runs?|running|drives?|cycloid|figure[- ]?(8|eight)|zig ?zag|wav\w*)\b", re.I)
+
+def _plan_scene(query: str, language: str, need3d: bool) -> str:
+    """Think before drawing: a short animation plan — what is on screen and where, the EXACT path of anything that moves
+    (as an equation the page can draw), how its speed changes, and the order in which the parts appear. The builder
+    then follows it. One small call; it is what lets the AI 'imagine' motions it has no ready-made model for."""
+    system = ("You are an expert science/maths animator planning an animation BEFORE it is built. Think it through carefully, "
+              "then write a compact plan. Canvas is 640×400 px (y down) for 2D; world units with z up for 3D.\n"
+              "Plan:\n1. CONCEPT: the one idea the animation must make clear, and the correct science/maths behind it.\n"
+              "2. MODEL: canvas (2D custom) or scene3d (3D) — or a ready model if one obviously fits.\n"
+              "3. OBJECTS: each with an id, what it is, and its exact position/size (px or world units). Tracks and paths "
+              "given as EQUATIONS: 2D polar r(t) in px with t in radians (a spiral: polar '12+9*t', tr [0, 18.85]) or fx(t), fy(t) "
+              "(px from an origin, y up); 3D ex(t), ey(t), ez(t). Check the numbers fit the screen.\n"
+              "4. MOTION: what moves, ON which path id, which direction, where it starts, how its speed changes and WHY "
+              "(e.g. slower when higher — energy; faster when closer — Kepler).\n"
+              "5. STEPS (4–7): for each, what the voice says (one idea) and which object ids appear or change in it — parts "
+              "appear one by one in the order they are explained; the last step shows everything.\n"
+              "Be precise and physically correct. Plain text, at most 220 words.")
+    try:
+        raw, used = llm_patient([{"role": "system", "content": system},
+                                 {"role": "user", "content": f"Plan an animation for: {query[:1500]}" + (" (it must be 3D)" if need3d else "")}],
+                                "chat", max_tokens=700, temperature=0.3, max_wait=20, reasoning="medium")
+        plan = (raw or "").strip()
+        if len(plan) > 80:
+            print(f"[plan] {len(plan)} chars via {used}")
+            return plan[:2200]
+    except Exception as e:
+        print(f"[plan] skipped: {e}")
+    return ""
+
 def make_scene(query: str, language: str, ctx: str = "", solution: str = "", explicit: bool = False, budget: float = 100,
                max_rounds: int = 4, seed: dict | None = None, seed_errs: list | None = None, progress=None,
                give_best: bool = False) -> dict | None:
@@ -5242,6 +5576,12 @@ def make_scene(query: str, language: str, ctx: str = "", solution: str = "", exp
     history: list[str] = list(seed_errs or [])           # every mistake ever found: no version may bring one back
     stale, builds, redos, last_body = 0, 0, 0, ""
     fresh = best is None                                  # build from scratch (first time, or after a 'redo' verdict)
+    plan = ""
+    if fresh and (explicit or need3d or _MOTION_RE.search(query)) and budget > 40:
+        say("Thinking through the animation: what to draw, how it moves, in what order…")
+        plan = _plan_scene(query, language, need3d)
+    plan_note = ("\n\nYOUR ANIMATION PLAN (worked out first — follow it: same objects, positions, path equations, motion "
+                 "and step order; fix it only where it is wrong):\n" + plan) if plan else ""
     def left(): return budget - (time.time() - t0)
     def better(sc_, e_, r_):
         if best is None: return True
@@ -5254,7 +5594,7 @@ def make_scene(query: str, language: str, ctx: str = "", solution: str = "", exp
             say("Building the animation…" if best is None else "The checker found it wrong at its core — redesigning it from scratch…")
             avoid = ("\n\nEARLIER VERSIONS WERE WRONG. Think it through again from the science and avoid ALL of these mistakes: "
                      + " | ".join(history)[:1800]) if history else ""
-            sc = _make_scene(base_q + avoid + (simple if builds >= 2 else ""), language, ctx, solution,
+            sc = _make_scene(base_q + plan_note + avoid + (simple if builds >= 2 else ""), language, ctx, solution,
                              force=builds >= 1 and explicit, think="high" if (history or need3d) else "")
             builds += 1
             if sc is None:
@@ -5626,7 +5966,21 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "", fo
               "(x,y) and (x2,y2) so a circuit is a closed loop of these plus wires, meter{x,y,text:'A'|'V'|'G'}, magnet{x,y,w,h,angle}, "
               "charge{x,y,q (+ or − number),r}, field{charges:[ids]} (the page TRACES the real electric/magnetic field lines from those "
               "charges and magnets), electron/proton/neutron/dot{x,y} or moving {n:copies,move:{along:[[x,y]…],speed}} (e.g. electrons "
-              "drifting round a circuit — speed < 0 reverses), nucleus{x,y,Z,N}, atom{x,y,r,text:'Na' (its symbol, or 'Cl-' for an ion — "
+              "drifting round a circuit — speed < 0 reverses). An object that TRAVELS ROUND A TRACK (a ball in a vertical loop, a car "
+              "on a circular road, a planet on its orbit, a bead on a wire): draw the track as a circle/ellipse/curve, then give the "
+              "moving dot \"move\":{\"on\":\"<track id>\",\"speed\":px per s,\"g\":300} — it follows that exact shape round and "
+              "round (a circle starts at its lowest point, going up the right-hand side); with g it slows going up and speeds up "
+              "coming down, as energy conservation says (speed = its speed at the lowest point); a track made of a ramp + a loop is "
+              "one curve{pts} (up to 120 points) with the dot moving on it. ANY OTHER TRACK SHAPE (a spiral, a figure-8, a cycloid, a "
+              "wavy road, a rose curve): draw it from its EQUATION and let the page compute it exactly — curve{x,y (its origin, px), "
+              "polar:'r in t' (r in px, t = the angle in radians, counter-clockwise; e.g. an outward spiral polar:'12+9*t', "
+              "tr:[0,18.85] = three turns), or fx:'…',fy:'…' in t (px from the origin, y measured UP; e.g. a figure-8 fx:'120*sin(t)',"
+              "fy:'60*sin(2*t)', tr:[0,6.283])} — then the moving object rides it with move:{on:'<curve id>',speed}. A ROUTE MADE OF PIECES (a straight "
+              "road into a spiral, round to its centre, then out along another straight road; a ramp into a loop and out): draw each "
+              "piece (line / curve / circle) so that each one ENDS where the next one BEGINS (work out the end points from the "
+              "equations), then move:{on:['in','spiral','out'],speed} — the object rides them in that order and the page turns each "
+              "piece the right way round by itself (so a spiral is followed inward if the route comes in at its outer end). Start the "
+              "object where the story starts (move.start 0–1 along the track; dir:-1 to travel the other way). nucleus{x,y,Z,N}, atom{x,y,r,text:'Na' (its symbol, or 'Cl-' for an ion — "
               "the page puts the correct number of electrons on every shell itself),spin}, "
               "lattice{x,y,size,kind:sc|bcc|fcc}, beaker{x,y,w,h,level 0–1,fill}, particles{x,y,w,h,n,speed,temp,split,open} (a gas: "
               "particles really move; raise temp and they speed up; split:true with open later = diffusion), wave{x,y,x2,amp,wl,speed}, "
@@ -5635,7 +5989,9 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "", fo
               "explained: \"sim\":{\"set\":[{\"id\":\"S1\",\"on\":true},{\"id\":\"B1\",\"glow\":1},{\"id\":\"e\",\"move\":{\"speed\":80}},"
               "{\"id\":\"N1\",\"opacity\":0},{\"id\":\"g\",\"at\":5}]} — numbers glide smoothly (positions, opacity, glow, level, temp, "
               "amp, at…), so make things appear (opacity 0 → 1), move, grow, light up, decay, react. Step 1 shows the set-up; the middle "
-              "steps change ONE thing each while saying why; 'show' names the object id being talked about. Values you show must be "
+              "steps change ONE thing each while saying why; 'show' names the object id being talked about — the page then reveals "
+              "the parts ONE BY ONE, each in the first step that names it, and shows EVERYTHING together at the end and in the still "
+              "picture, so every part must be named by 'show' or 'set' in the step that explains it. Values you show must be "
               "worked out correctly (put the working on the board).\n"
               "3D ANIMATION — when the idea needs DEPTH and no model above fits (conic sections as cuts of a double cone, solids, "
               "cross-sections, volumes, planes and lines in space, vectors and cross products, surfaces z = f(x, y), helices, magnetic "
@@ -5648,7 +6004,10 @@ def _make_scene(query: str, language: str, ctx: str = "", solution: str = "", fo
               "box{c,size:[x,y,z]}, plane{c,tilt: ° from horizontal,rot: ° about z (or normal:[x,y,z]),w,h} (use opacity .35 so things show "
               "through), section{plane: plane id,of: cone/cylinder/sphere id} — the page computes the EXACT cut, draws it boldly and names "
               "it (circle, ellipse, parabola, hyperbola) with its eccentricity e, live as the plane moves; surface{expr in x and y,xr,yr,c}, "
-              "curve{pts:[[x,y,z]…]} or curve{ex,ey,ez in t,tr:[t0,t1],t1 (grow it by gliding t1)}, line{a,b,dash}, arrow{a,b,label} "
+              "curve{pts:[[x,y,z]…]} or curve{ex,ey,ez in t,tr:[t0,t1],t1 (grow it by gliding t1)} (a helix: ex:'cos(t)',ey:'sin(t)',"
+              "ez:'0.15*t', tr:[0,18.85]; a conical spiral: ex:'0.1*t*cos(t)',ey:'0.1*t*sin(t)',ez:'0.1*t'); ANY object (a sphere, a "
+              "point, a small box) RIDES a curve (or several curves/lines in a row: \"on\":[\"in\",\"helix\",\"out\"]) with \"move\":{\"on\":\"<curve id>\",\"speed\": world units per s,\"g\": 9.8 to slow "
+              "going up and speed up coming down,\"start\":0–1,\"dir\":-1 to reverse}, line{a,b,dash}, arrow{a,b,label} "
               "(vectors, forces, fields), point{c,label}, label{c,text}, axes{len}, atom{c,el:'C',r} and bond{a,b,order} for molecules, "
               "lattice{c,size,kind:sc|bcc|fcc}, mesh{verts:[[x,y,z]…],faces:[[0,1,2]…]} for any polyhedron. Every step changes the scene "
               "while it is explained: \"sim\":{\"set\":[{\"id\":\"cut\",\"tilt\":40},{\"id\":\"camera\",\"yaw\":20,\"pitch\":10,\"zoom\":1.4},"
