@@ -4846,7 +4846,7 @@ def _mol_symmetry(q: str) -> dict | None:
         shape, angle = "bent", "104.5°" if f == "H2O" else "about 92°"
     for i, p_ in enumerate(pts):
         objs.append({"id": f"B{i+1}", "type": "atom", "c": [round(x, 4) for x in p_], "el": outer, "r": .3 if outer == "H" else .42,
-                     "names": [outer, f"{outer} atom"]})
+                     "label": f"{outer}{i+1}", "names": [f"{outer}{i+1}", outer, f"{outer} atom"]})
         objs.append({"id": f"k{i+1}", "type": "bond", "a": [0, 0, 0], "b": [round(x, 4) for x in p_], "order": 1})
     cross = lambda u, v: [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
     def unit(v):
@@ -4888,6 +4888,25 @@ def _mol_symmetry(q: str) -> dict | None:
                       (["s1", "s2"], f"So {pretty} has two planes of symmetry, both containing the {centre} atom.")]
             ans = f"{pretty} (bent) has 2 planes of symmetry (σv): the molecular plane and the plane bisecting the H–{centre}–H angle."
             board = [r"\sigma_v:\ \text{molecular plane}", r"\sigma_v':\ \text{bisects the bond angle}", r"\text{total} = 2"]
+    if _SEP_RE.search(q):                                  # "show each plane separately": one plane per step, then all together
+        X = lambda i: f"{outer}{i + 1}"
+        if kind == "tetra":
+            ind = [(f"s{k+1}", f"it contains {centre}, {X(i)} and {X(j)}. {X(*[x for x in range(4) if x not in (i, j)][:1])} and "
+                               f"{X([x for x in range(4) if x not in (i, j)][1])} lie on opposite sides of it, as mirror images.")
+                   for k, (i, j) in enumerate([(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)])]
+        elif kind == "pyramidal":
+            ind = [(f"s{i+1}", f"it contains {centre}, the lone pair and {X(i)}; {X((i+1) % 3)} and {X((i+2) % 3)} are mirror images across it.")
+                   for i in range(3)]
+        elif kind == "planar3":
+            ind = [("sh", f"the plane of the molecule itself: {centre} and all three {outer} atoms lie in it.")] + \
+                  [(f"s{i+1}", f"it is perpendicular to the molecule and contains the {centre}–{X(i)} bond; it swaps {X((i+1) % 3)} and {X((i+2) % 3)}.")
+                   for i in range(3)]
+        else:
+            ind = [("s1", f"the plane of the molecule: {centre}, {X(0)} and {X(1)} all lie in it."),
+                   ("s2", f"perpendicular to the molecule, through {centre}, cutting the bond angle in half; it swaps {X(0)} and {X(1)}.")]
+        n_ = len(ind)
+        groups = [([pid], f"Plane {k+1} of {n_}: {txt}") for k, (pid, txt) in enumerate(ind)] + \
+                 [([pid for pid, _ in ind], f"Here are all {n_} planes of symmetry of {pretty} together.")]
     objs += planes
     allp = [p["id"] for p in planes]
     steps = [{"say": f"Here is {pretty}. It is {shape}, with bond angle {angle}. A plane of symmetry divides the molecule so that one half is the exact mirror image of the other.",
@@ -4909,6 +4928,8 @@ def _mol_symmetry(q: str) -> dict | None:
     return {"title": f"Planes of symmetry of {pretty}", "kind": "sim", "board": board, "steps": steps, "answer": ans, "explain": explain,
             "sim": {"model": "scene3d", "params": s3, "vectors": [], "facts": ans}}
 
+_SEP_RE = re.compile(r"\b(individual\w*|separate\w*|seperat\w*|seprat\w*|one (by|at a) (one|time)|each (plane|one|of them)|singly|one after (another|the other)|"
+                     r"apart|isolat\w*)\b", re.I)
 _POS_RE = re.compile(r"\b(pos|p\.o\.s)\b", re.I)                        # "pos of ch4": planes of symmetry
 
 def auto_symmetry(q: str) -> dict | None:
@@ -5018,6 +5039,25 @@ def auto_symmetry(q: str) -> dict | None:
                  r"\text{any angle} \Rightarrow \infty"] + ([r"+\;1 \text{ horizontal (middle)}"] if kind == "cylinder" else [])
     name = {"cube": "cube", "cuboid": "cuboid", "square_cuboid": "cuboid", "square_pyramid": "square pyramid", "tri_prism": "triangular prism",
             "tetrahedron": "regular tetrahedron", "sphere": "sphere", "cylinder": "cylinder", "cone": "cone"}[kind]
+    if _SEP_RE.search(q) and kind not in ("sphere", "cylinder", "cone"):    # each plane on its own, then all together
+        desc = {"pA": "parallel to the left and right faces, through the centre", "pB": "parallel to the front and back faces, through the centre",
+                "pC": "parallel to the top and bottom faces, through the centre"}
+        if kind == "cube":
+            desc.update({"pD": "diagonal, through one pair of opposite vertical edges", "pE": "diagonal, through the other pair of opposite vertical edges",
+                         "pF": "diagonal, through a pair of opposite front-to-back edges", "pG": "diagonal, through the other pair of front-to-back edges",
+                         "pH": "diagonal, through a pair of opposite left-to-right edges", "pI": "diagonal, through the other pair of left-to-right edges"})
+        elif kind == "square_cuboid":
+            desc.update({"pD": "diagonal, through one pair of opposite long edges", "pE": "diagonal, through the other pair of opposite long edges"})
+        elif kind == "square_pyramid":
+            desc = {"pA": "vertical, through the apex and the midpoints of two opposite base edges", "pB": "vertical, through the apex and the midpoints of the other two base edges",
+                    "pC": "vertical, through the apex and one diagonal of the base", "pD": "vertical, through the apex and the other diagonal of the base"}
+        elif kind == "tri_prism":
+            desc = {"pA": "horizontal, halfway up, swapping the two triangular ends", "pB": "vertical, through one long edge and the middle of the opposite face",
+                    "pC": "vertical, through the second long edge and the middle of its opposite face", "pD": "vertical, through the third long edge and the middle of its opposite face"}
+        n_ = len(planes)
+        groups = [([p_["id"]], f"Plane {k+1} of {n_}: " + desc.get(p_["id"], "it contains one edge and the midpoint of the opposite edge") +
+                   ". The two halves on either side are mirror images.") for k, p_ in enumerate(planes)] + \
+                 [([p_["id"] for p_ in planes], f"Here are all {n_} planes of symmetry together.")]
     objs = solid + planes
     allp = [p["id"] for p in planes]
     steps = [{"say": f"Here is a {name}. A plane of symmetry cuts a solid into two halves that are exact mirror images of each other.",
@@ -5513,6 +5553,11 @@ def _confirm_errors(query: str, sc: dict, errs: list[str]) -> list[str]:
     if len(keep) < len(errs): print(f"[confirm] {len(errs) - len(keep)} false alarm(s) dropped, {len(keep)} real")
     return keep
 
+_CHANGE_RE = re.compile(r"\b(only|just the|instead|slow(er|ly)?|faster|zoom\w*|from (the )?(top|side|above|below|front|back)|top view|"
+                        r"side view|colou?r(ed|s)?\b|without|bigger|larger|smaller|highlight\w*|rotat(e|ing) (it|the)|turn (it|the)|"
+                        r"change (it|the|to)|differently|also show|add (a|an|the)|remove|hide|label (the|each|all)|name (the|each)|mark (the|each)|"
+                        r"show (me )?(the )?(bond angles?|lone pairs?|distances?|axis|axes|cent(re|er)|forces?|graph)|compare|versus|vs)\b", re.I)
+
 _MOTION_RE = re.compile(r"\b(mov\w*|travel\w*|tracks?|paths?|orbit\w*|spiral\w*|helix|helical|loops?|roll\w*|slid\w*|falls?|falling|"
                         r"trajector\w*|rotat\w*|revolv\w*|spin\w*|flow\w*|circular motion|swing\w*|oscillat\w*|bounc\w*|projectile|"
                         r"race|runs?|running|drives?|cycloid|figure[- ]?(8|eight)|zig ?zag|wav\w*)\b", re.I)
@@ -5547,17 +5592,28 @@ def _plan_scene(query: str, language: str, need3d: bool) -> str:
 
 def make_scene(query: str, language: str, ctx: str = "", solution: str = "", explicit: bool = False, budget: float = 100,
                max_rounds: int = 4, seed: dict | None = None, seed_errs: list | None = None, progress=None,
-               give_best: bool = False) -> dict | None:
+               give_best: bool = False, no_exact: bool = False) -> dict | None:
     """A visual explanation that gets better every round until it is right.
     Each round: REPAIR the best version so far (keeping everything that is right) → strict review → second opinion on
     complaints that survive a fix. Only when the reviewer says the animation is wrong at its core ("redo") is it thrown
     away and designed again from scratch — with every earlier mistake listed so none comes back. Repairs, redesigns and
     3D scenes are thought through first (reasoning on). The best version is always kept, so a round never makes it worse.
     give_best: when the rounds or the time run out, return the best version (with '_errs' = what is still flagged)."""
-    ex = exact_scene(query, language)
-    if ex: return ex                                      # drawn exactly from the geometry: nothing to check or fix
-    t0 = time.time()
     say = progress or (lambda s: None)
+    ex = None if no_exact else exact_scene(query, language)
+    if ex:                                                # drawn exactly from the geometry: nothing to check or fix …
+        if not _CHANGE_RE.search(query): return ex
+        # … unless the user asked for something the ready-made animation doesn't do ('only', 'from the top', 'label …'):
+        # the AI gets the exact animation and edits it to match the request, keeping every number and position
+        say("Adapting the animation to exactly what you asked…")
+        req = ("THE USER ASKED FOR THIS — apply it exactly, keeping everything else (all numbers, positions, equations and "
+               f"facts in this animation are correct; do not change them): {query[:400]}")
+        out = make_scene(query, language, ctx, solution, explicit, budget=min(budget, 90), max_rounds=2, seed=ex, seed_errs=[req],
+                         progress=progress, give_best=True, no_exact=True)
+        if out and not out.get("_errs") and out is not ex: return out
+        print("[scene] could not adapt the exact animation — showing it as it is")
+        return ex
+    t0 = time.time()
     need3d = bool(WANTS_3D_RE.search(query)) or bool(re.search(r"\b(" + _S3_SEC + r")\b", query, re.I))
     def good(x):                                    # a real animation — and a 3D one when 3D was asked for
         return _is_animated(x) and (not WANTS_3D_RE.search(query) or ((x.get("sim") or {}).get("model") in _3D_MODELS))
